@@ -125,13 +125,16 @@ class App:
         self.cfg = cfg
         self.worker: Worker | None = None
         self._img_ref = None
+        self._canvas_item_id = None
+        self._preview_max = 640      # 预览图最大边长（像素），防主线程拖慢 worker
+        self._poll_ms = 8           # UI 轮询间隔：新帧才重绘，避免 30 ms 定时挡住 30 fps
         self._depth_view = tk.BooleanVar(value=False)
         self._status_text = tk.StringVar(value="未启动")
         self._info_text = tk.StringVar(value="")
         self._last_seq = -1
         self._ui_tick = 0
         self._build_ui()
-        self.root.after(30, self._poll)
+        self.root.after(self._poll_ms, self._poll)
 
     # ------------------------------------------------------------------
     def _build_ui(self):
@@ -260,7 +263,7 @@ class App:
                     if seq != self._last_seq:
                         self._last_seq = seq
                         self._update_step(step)
-        self.root.after(30, self._poll)
+        self.root.after(self._poll_ms, self._poll)
 
     def _update_info(self, w: Worker):
         def fmt(k, v):
@@ -326,10 +329,20 @@ class App:
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         cw = max(self.canvas.winfo_width(), 320)
         ch = max(self.canvas.winfo_height(), 240)
-        pil = Image.fromarray(rgb).resize((cw, ch), Image.BILINEAR)
-        self._img_ref = ImageTk.PhotoImage(pil)
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor=tk.NW, image=self._img_ref)
+        # 预览按画布等比缩放，但限制最大边长：Tk 的 PhotoImage 是纯 Python 侧拷贝，
+        # 画布越大主线程越慢，会反过来抢 worker 的 GIL（表现为整体掉帧）。
+        scale = min(cw / rgb.shape[1], ch / rgb.shape[0], self._preview_max / max(rgb.shape[:2]))
+        tw = max(2, int(rgb.shape[1] * scale))
+        th = max(2, int(rgb.shape[0] * scale))
+        rgb = cv2.resize(rgb, (tw, th), interpolation=cv2.INTER_LINEAR)
+        self._img_ref = ImageTk.PhotoImage(Image.fromarray(rgb))
+        ox = (cw - tw) // 2
+        oy = (ch - th) // 2
+        if self._canvas_item_id is None:
+            self._canvas_item_id = self.canvas.create_image(ox, oy, anchor=tk.NW, image=self._img_ref)
+        else:
+            self.canvas.coords(self._canvas_item_id, ox, oy)
+            self.canvas.itemconfig(self._canvas_item_id, image=self._img_ref)
 
     # ------------------------------------------------------------------
     def on_close(self):

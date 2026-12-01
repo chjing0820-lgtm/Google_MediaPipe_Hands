@@ -572,3 +572,30 @@ JSON 的 `diagnostics.ik_refined` 记录本帧生效的手指数量（0–5）�
 - 只在手指"部分蜷曲/伸直"时收益明显；握拳时三关节挤在一起，骨长先验不稳，靠 `ik_max_dz_m` 保护。
 - 先验是时间中值，快速张合（<0.7 s 完成一次）会有轻微滞后。
 - 仍是"几何约束"而非学习式方法，不会自己变聪明；要比现有方案更有新意，需要自采数据 + 时序模型，而不是继续加规则。
+
+### 15.6 GUI 掉帧排查（`tools/gui_perf.py`）
+
+「卡」不一定是求解慢。用探针把 worker 与主线程分开计时：
+
+```powershell
+.venv\Scripts\python.exe tools\gui_perf.py --seconds 20            # 真机
+.venv\Scripts\python.exe tools\gui_perf.py --seconds 20 --source synthetic
+```
+
+本机实测（i7-13700KF，Gemini 2 USB2.0，640×480@30）：
+
+| 版本 | pipeline.step 中位 | 主线程渲染 中位 | 显示刷新 |
+|---|---|---|---|
+| v1.3 初版（坐标下降 + 全尺寸重绘） | 33.4 ms | 14.4 ms | 15.8 fps |
+| 解析解 + cv2 缩放/原地换图 | 33.2 ms | 10.7 ms | 15.8 fps |
+| 预览限 720 / 轮询 12 ms | 33.2 ms | 9.2 ms | 23 fps |
+| 预览限 640 / 轮询 8 ms（当前） | 33.3 ms | 8.0 ms | 25.8 fps（≈ pipeline 帧率） |
+
+结论：主线程 `ImageTk.PhotoImage` + canvas 重绘在 Windows 上约 4–10 ms，`after(30)` 又把刷新钉死在 ~25 fps；把轮询降到 8 ms、只在新帧时原地 `itemconfig`、预览限 640 后，显示帧率与 pipeline 基本对齐（30 fps 相机、面板 fps 显示 30.1）。
+
+可调常量（`gui_app.py` 的 `App.__init__`）：
+
+| 名称 | 默认 | 作用 |
+|---|---|---|
+| `_poll_ms` | 8 | UI 轮询间隔；调大更省 CPU，调小更跟手 |
+| `_preview_max` | 640 | 预览最大边长；越大越清晰但主线程越慢 |
