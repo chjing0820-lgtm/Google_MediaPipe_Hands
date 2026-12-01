@@ -90,6 +90,26 @@ class MediaPipeHandDetector:
             self._gesture = None
         self._last_ts_ms = 0
 
+        # 可选：RTMPose 二次回归（refine）。默认关闭，config.json → pose_refine.enabled
+        self.refine = None
+        self.refine_info = ""
+        rc = cfg.get("pose_refine", {}) or {}
+        self.refine_pad = float(rc.get("pad_ratio", 1.25))
+        self.refine_score_min = float(rc.get("score_min", 0.30))
+        if bool(rc.get("enabled", False)) and str(rc.get("engine", "rtmpose")).lower() == "rtmpose":
+            try:
+                from .rtmpose import RTMPoseHand
+                mp_model = str(rc.get("model") or "")
+                if mp_model and not os.path.isabs(mp_model) and base_dir:
+                    mp_model = os.path.join(base_dir, mp_model)
+                self.refine = RTMPoseHand(mp_model, device=str(rc.get("device", "auto")))
+                self.refine_info = self.refine.describe()
+                print(f"[INFO] 关键点二次回归已启用：{self.refine_info}")
+            except Exception as exc:
+                self.refine = None
+                self.refine_info = f"不可用: {exc}"
+                print(f"[WARN] RTMPose refine 启用失败，回退 MediaPipe 原始关键点：{exc}")
+
     def _prepare(self, color_bgr: np.ndarray):
         """
         缩放检测输入。保持长宽比做 letterbox（补黑边），而不是直接拉伸——
@@ -151,6 +171,19 @@ class MediaPipeHandDetector:
             wlm = res.hand_world_landmarks[0]
             if len(wlm) == 21:
                 world_3d = np.array([[p.x, p.y, p.z] for p in wlm], dtype=np.float64)
+
+        # RTMPose 二次回归：用 MediaPipe 的点估手部 ROI，再在 ROI 上做 SimCC 回归。
+        # 只换"回归抖动"最大的那一段，检测与跟踪仍由 MediaPipe 负责。
+        if self.refine is not None:
+            try:
+                new_pts, sc = self.refine.infer(color_bgr, pts,
+                                                pad_ratio=self.refine_pad,
+                                                score_min=self.refine_score_min)
+                if new_pts is not None:
+                    pts = new_pts
+            except Exception as exc:
+                self.refine_info = f"推理异常: {exc}"
+
         return LandmarkResult(points_px=pts, handedness=label, score=score,
                               canned=canned, canned_score=canned_score,
                               world_3d=world_3d)
@@ -173,10 +206,10 @@ class AsyncHandDetector:
     相机与界面保持 30 fps，控制部分使用最近一次结果（延迟约一帧推理时间）。
     """
 
-    def __init__(self, cfg: dict, base_dir: str):
+    def __init__(self, cfg: dict, base_dir: str, base_detector=None):
         import threading
         self.cfg = cfg
-        self._sync = MediaPipeHandDetector(cfg, base_dir=base_dir)
+        self._sync = base_detector or MediaPipeHandDetector(cfg, base_dir=base_dir)
         mp_cfg = cfg.get("mediapipe", {})
         self.max_stale_ms = float(mp_cfg.get("max_landmark_age_ms", 150.0))
         self._threading = threading

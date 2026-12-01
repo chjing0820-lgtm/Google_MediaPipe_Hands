@@ -42,6 +42,8 @@ def parse_args():
     p.add_argument("--quiet", action="store_true", help="不打印 JSON，只打印状态行")
     p.add_argument("--ik", choices=["on", "off"], default=None,
                    help="深度约束关节角求解 A/B 开关（覆盖 config.json 的 solver.ik_refine）")
+    p.add_argument("--pose", choices=["mediapipe", "rtm"], default=None,
+                   help="关键点后端：mediapipe（原链路）或 rtm（RTMDet+RTMPose，需 models/ 下两个 onnx）")
     return p.parse_args()
 
 
@@ -55,6 +57,12 @@ def main() -> int:
         cfg["gesture"]["manual_class"] = args.gesture
     if args.ik:
         cfg.setdefault("solver", {})["ik_refine"] = (args.ik == "on")
+    if args.pose:
+        pr = cfg.setdefault("pose_refine", {})
+        if args.pose == "rtm":
+            pr["enabled"], pr["mode"] = True, "full"
+        else:
+            pr["enabled"] = False
 
     from hand_teleop import winperf
     try:

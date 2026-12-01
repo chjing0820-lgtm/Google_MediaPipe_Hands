@@ -435,6 +435,8 @@ def main():
     ap.add_argument("--source", choices=["camera", "synthetic"], default=None)
     ap.add_argument("--autostart", action="store_true", help="启动后立即开始采集")
     ap.add_argument("--gesture", default=None, help="手动手势（覆盖分类网络）")
+    ap.add_argument("--pose", choices=["mediapipe", "rtm"], default=None,
+                    help="关键点后端：mediapipe 或 rtm（RTMDet+RTMPose）")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -443,6 +445,12 @@ def main():
     if args.gesture:
         cfg["gesture"]["mode"] = "manual"
         cfg["gesture"]["manual_class"] = args.gesture
+    if args.pose:
+        pr = cfg.setdefault("pose_refine", {})
+        if args.pose == "rtm":
+            pr["enabled"], pr["mode"] = True, "full"
+        else:
+            pr["enabled"] = False
 
     # 进程级：退出 Win11 效率模式（EcoQoS）+ 提优先级；high_perf=false 可整体关闭
     try:

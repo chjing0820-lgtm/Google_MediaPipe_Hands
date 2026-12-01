@@ -784,4 +784,95 @@ p50 完全不变（本来就满速），**变的是长尾**：帧间隔 p99 从 
 
 判断卡顿只看两列：**帧间隔 p99** 和 `step` p99。`lat` 是"这一帧相对最近 60 帧里最快到达的那帧多等的时间"（相机时间戳是设备时钟，墙钟偏移取滑动最小值估计），反映调度抖动，不是绝对端到端延迟。
 
+## 20. v1.6：RTMPose + CUDA 关键点后端（换掉 MediaPipe 回归）
+
+### 20.1 为什么要换
+
+v1.4 用几何（像素直线度 + 深度外展度）去救手势分类，但**关键点本身不准的时候，几何规则也救不回来**。MediaPipe 的 hand landmark 是"检测框 → 裁剪 → 回归"，在遮挡、拳型、侧手时会长尾抖动、点位整体漂移（`Log/pose_mp_vs_rtm.png` 里 victory 那格，21 点明显挤在掌心）。RTMPose 是 SimCC（坐标分类）方案，对关键点的空间分布约束更强，开源界公认精度更高。
+
+v1.6 把整条"检测 → 回归"换成 **RTMDet-nano（手部检测）+ RTMPose-m hand5（21 点回归）**，全链路 ONNX Runtime + CUDA，MediaPipe 只保留作为 A/B 对照。
+
+### 20.2 两个模型与来源
+
+| 模型 | 文件 | 输入 | 输出 |
+|---|---|---|---|
+| RTMDet-nano hand | `rtmdet_nano_8xb32-300e_hand-267f9c8f/end2end.onnx`（3.9 MB） | `[1,3,320,320]` BGR，letterbox | `dets[1,N,5]`(x1,y1,x2,y2,score)、`labels[1,N]` |
+| RTMPose-m hand5 | `rtmpose-m_simcc-hand5_..._74fb594/end2end.onnx`（53.8 MB） | `[1,3,256,256]` RGB，ImageNet 归一化 | `simcc_x/y[1,21,512]`（split_ratio=2） |
+
+下载（openmmlab 站点国内可达，`github.com` / `huggingface.co` 在这台机器上不可达）：
+
+```powershell
+curl.exe -L -o rtmpose.zip https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320.zip
+curl.exe -L -o rtmdet.zip  https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmdet_nano_8xb32-300e_hand-267f9c8f.zip
+```
+
+解压到 `models/` 下（`config.json → pose_refine.det_model / model` 已按解压后的实际路径写好）。
+
+### 20.3 CUDA 装起来的三个坑（照着踩会静默回 CPU）
+
+1. **ORT 版本要和 CUDA 匹配**：`pip install onnxruntime-gpu` 装到 1.32 需要 **CUDA 13**，本机是 CUDA 12 → 报 `Require cuDNN 9.* and CUDA 13.*` 后**静默回落到 CPU**，不报错，只是慢。用 `onnxruntime-gpu==1.20.2`（CUDA 12 + cuDNN 9）。
+2. **cuDNN / cuBLAS 走 pip 包**：`nvidia-cudnn-cu12==9.1.0.70`、`nvidia-cublas-cu12`、`nvidia-cuda-nvrtc-cu12`、`nvidia-cuda-runtime-cu12`，不用装 CUDA Toolkit。
+3. **少一个 cufft 就起不来**：只装 cudnn+cublas+cudart 时 `LoadLibrary failed with error 126`；补 `nvidia-cufft-cu12` 才成功。这些 DLL 的 `bin` 目录必须在 `import onnxruntime` **之前**塞进 `os.add_dll_directory` + `PATH`，已封装成 `rtmpose.py` 里的 `_preload_cuda_dlls()`（模块导入即执行）。
+
+生效验证：`EP: ['CUDAExecutionProvider', 'CPUExecutionProvider']`。
+
+### 20.4 两种接入方式
+
+`config.json → pose_refine`：
+
+```json
+"pose_refine": {
+  "enabled": true,
+  "mode": "full",
+  "engine": "rtmpose",
+  "device": "auto",
+  "det_model": "models/rtmdet_nano_hand/.../end2end.onnx",
+  "model": "models/rtmpose_m_hand5/.../end2end.onnx",
+  "pad_ratio": 1.25,
+  "score_min": 0.30
+}
+```
+
+- **`mode: "full"`**：MediaPipe 完全不参与，检测和 21 点都由 RTM 出。**精度最好**，代价是丢掉 MediaPipe 自带的 canned 手势识别（`gesture` 分类只能靠 geometry3d）。
+- **`mode: "refine"`**：MediaPipe 先出框和点，RTMPose 在它给的 ROI 上重算一遍替换点位。保留 canned 手势，但多跑一路，且 ROI 由 MediaPipe 的 21 点反推——握拳时 ROI 会缩到掌心，点位会飘（这也是最终选 `full` 的原因）。
+
+命令行切换（`config.json` 的默认值不用动）：
+
+```powershell
+.venv\Scripts\python.exe main.py --source camera --pose rtm      # RTMDet+RTMPose
+.venv\Scripts\python.exe main.py --source camera --pose mediapipe # 原链路
+.venv\Scripts\python.exe gui_app.py --autostart --pose rtm
+```
+
+`pose_refine.enabled=false` 或后端初始化失败时自动回退 MediaPipe，不会因为缺模型文件起不来。
+
+### 20.5 实测数据（RTX 4060 Ti）
+
+| 项 | CPU (ORT) | GPU (CUDA) |
+|---|---|---|
+| RTMPose 单模型 | 6.79 ms (p50) | **2.48 ms (p50) / 3.72 ms (p99)** |
+| RTMDet-nano 单模型 | 2.80 ms | — |
+| `det.detect`（含 letterbox + 归一化） | — | 5.38 ms |
+| `pose.infer_box`（含裁剪 + 归一化 + SimCC 解码） | — | 4.20 ms |
+| **全链路** | 28.7 ms | **9.20 ms (p50) / 10.90 ms (p99)** |
+
+真机 `--pose rtm` 跑 40 帧：界面稳定 **30.0 fps**，无掉帧。
+
+要诚实说一句：**9.2 ms 跟 MediaPipe 的 8.3 ms 基本打平，延迟上没有数量级优势**。原因是两个小模型摊上 GPU 的 H2D/D2H + kernel 启动开销，推理本身只占 2.5 ms，剩下的都是预处理和后处理在 CPU 上。RTMPose 在这套链路里换来的是**精度**（见下），不是速度。真要再压延迟，得把预处理也搬到 GPU（TensorRT 或 ORT 的 CUDA 预处理图），那是下一步。
+
+### 20.6 精度对照
+
+`Log/pose_mp_vs_rtm.png`（绿 = MediaPipe，橙 = RTMDet+RTMPose，同一张六格手型图）：
+
+- `open_palm`：两者基本重合。
+- `victory` / `thumbs_up` / `ok`：**MediaPipe 的点明显聚在掌心一侧**，RTM 的点分散在真实指节上。
+- `fist`：两者都偏挤（拳型本来就难），RTM 略好。
+
+六格全部检出、21/21 点齐全，检测框分数 0.67–0.85。
+
+### 20.7 踩过的两个正确性坑
+
+1. **RTMDet 要 BGR，不是 RGB**。一开始按 RGB 归一化（`mean=[123.675,116.28,103.53]`），框明显偏小、`victory` 格直接检不到手。改成 BGR 均值 `[103.53,116.28,123.675]` 后六格全中。
+2. **ROI 应该由检测器给，不能由 MediaPipe 的点反推**。refine 模式下用 21 点算 bbox，握拳时 bbox 缩到掌心，橙点直接飘出拳头；`pad_ratio` 从 1.25 加到 1.6 只能缓解。这条直接促成了 `full` 模式。
+
 

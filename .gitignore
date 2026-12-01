@@ -24,3 +24,7 @@ tools/_probe_*.py
 Log/*.png
 Log/*.txt
 Log/*.jsonl
+Log/*.md
+
+# 模型权重（体积大，按 README 的 curl 链接自行下载）
+models/

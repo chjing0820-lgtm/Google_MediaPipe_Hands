@@ -53,8 +53,21 @@ class TeleopPipeline:
         self.use_async = bool(mp_cfg.get("async", True)) and src != "synthetic"
         self.detector = None
         if src != "synthetic":
-            self.detector = (AsyncHandDetector(self.cfg, base_dir=ROOT_DIR) if self.use_async
-                             else MediaPipeHandDetector(self.cfg, base_dir=ROOT_DIR))
+            rc = self.cfg.get("pose_refine") or {}
+            mode = str(rc.get("mode", "refine")).lower()
+            if bool(rc.get("enabled", False)) and mode == "full":
+                # 整条链路换成 RTMDet + RTMPose：不用 MediaPipe 了
+                try:
+                    from .rtmpose import RTMHandDetector
+                    base_det = RTMHandDetector(self.cfg, base_dir=ROOT_DIR)
+                except Exception as exc:
+                    print(f"[WARN] RTMDet+RTMPose 后端不可用，回退 MediaPipe：{exc}")
+                    base_det = MediaPipeHandDetector(self.cfg, base_dir=ROOT_DIR)
+            else:
+                base_det = MediaPipeHandDetector(self.cfg, base_dir=ROOT_DIR)
+            self.detector = (AsyncHandDetector(self.cfg, base_dir=ROOT_DIR,
+                                               base_detector=base_det) if self.use_async
+                             else base_det)
         self.classifier = create_classifier(self.cfg)
         self.solver = HandTeleopSolver(self.cfg)
         self._dp = {**DEFAULT_DEPTH_PREPROC, **(self.cfg.get("depth_preproc") or {})}
