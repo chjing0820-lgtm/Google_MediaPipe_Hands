@@ -44,14 +44,23 @@ def draw_overlay(img: np.ndarray, landmarks: Optional[LandmarkResult], payload: 
                 repaired.add(i)
 
     if landmarks is not None:
-        pts = np.round(landmarks.points_px).astype(np.int32)
+        src_pts = np.asarray(landmarks.points_px, dtype=np.float32)[:, :2]
+        finite = np.isfinite(src_pts).all(axis=1)
+        pts = np.where(finite[:, None], np.round(np.nan_to_num(src_pts)),
+                       np.zeros_like(src_pts)).astype(np.int32)
         for a, b in HAND_BONES:
+            if not (finite[a] and finite[b]):
+                continue
             cv2.line(out, tuple(pts[a]), tuple(pts[b]), (90, 90, 90), 2)
         for name, idx in CHAIN_IDX.items():
             col = FINGER_COLORS[name]
             for a, b in zip(idx[:-1], idx[1:]):
+                if not (finite[a] and finite[b]):
+                    continue
                 cv2.line(out, tuple(pts[a]), tuple(pts[b]), col, 3)
         for k in range(21):
+            if not finite[k]:
+                continue
             ok = True if valid_flags is None else bool(valid_flags[k])
             if ok and k in repaired:
                 col = (255, 220, 0)          # 青色 = 边缘修复后取到的深度

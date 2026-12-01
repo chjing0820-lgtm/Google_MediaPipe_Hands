@@ -43,12 +43,18 @@ class StepResult:
 
 
 class TeleopPipeline:
-    def __init__(self, cfg: Optional[dict] = None, source: Optional[str] = None):
+    def __init__(self, cfg: Optional[dict] = None, source=None):
         self.cfg = cfg or load_config(None)
-        src = source or self.cfg.get("source", {}).get("type", "camera")
-        self.source_type = src
-        self.source = (SyntheticHandSource(self.cfg) if src == "synthetic"
-                       else Gemini2Camera(self.cfg))
+        if source is not None and not isinstance(source, str):
+            # 允许直接注入数据源对象（离线回放 / 测试用）
+            self.source = source
+            self.source_type = "custom"
+            src = self.source_type
+        else:
+            src = source or self.cfg.get("source", {}).get("type", "camera")
+            self.source_type = src
+            self.source = (SyntheticHandSource(self.cfg) if src == "synthetic"
+                           else Gemini2Camera(self.cfg))
         mp_cfg = self.cfg.get("mediapipe", {})
         self.use_async = bool(mp_cfg.get("async", True)) and src != "synthetic"
         self.detector = None

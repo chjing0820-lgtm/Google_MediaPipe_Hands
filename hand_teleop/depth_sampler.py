@@ -34,6 +34,11 @@ def sample_depth_median(
     if depth_m is None or depth_m.size == 0:
         return None, 0
 
+    # 关键点坐标可能是 NaN / inf（检测器漏点、手工置 NaN、图元陈旧）。
+    # int(round(nan)) 会直接抛 ValueError 把整帧带走，这里必须先挡掉。
+    if not (np.isfinite(u) and np.isfinite(v)):
+        return None, 0
+
     h, w = depth_m.shape[:2]
     ui, vi = int(round(float(u))), int(round(float(v)))
     if not (0 <= ui < w and 0 <= vi < h):

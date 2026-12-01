@@ -138,6 +138,10 @@
     "model": "models/rtmpose_m_hand5/20230831/rtmpose_onnx/rtmpose-m_simcc-hand5_pt-aic-coco_210e-256x256-74fb594_20230320/end2end.onnx",
     "pad_ratio": 1.25,
     "score_min": 0.3,
+    "det_score_min": 0.2,
+    "fallback_mp": true,
+    "box_hold_ms": 400.0,
+    "box_grow": 1.25,
     "mode": "full",
     "det_model": "models/rtmdet_nano_hand/20230831/rtmdet_onnx/rtmdet_nano_8xb32-300e_hand-267f9c8f/end2end.onnx"
   }

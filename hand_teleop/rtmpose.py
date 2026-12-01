@@ -45,8 +45,11 @@ class RTMHandDetector:
     判定走 geometry3d（深度 + 21 点），不依赖 canned，所以可以整条换掉。
     """
 
-    def __init__(self, cfg: dict, base_dir: Optional[str] = None):
+    def __init__(self, cfg: dict, base_dir: Optional[str] = None,
+                 fallback_mp: bool = True):
         rc = cfg.get("pose_refine", {}) or {}
+        self.cfg = cfg
+        self._base_dir = base_dir
         det_m = str(rc.get("det_model") or "")
         pose_m = str(rc.get("model") or "")
         if det_m and not os.path.isabs(det_m) and base_dir:
@@ -56,16 +59,60 @@ class RTMHandDetector:
         self.pipe = RTMHandPipeline(
             det_m, pose_m, device=str(rc.get("device", "auto")),
             pad_ratio=float(rc.get("pad_ratio", 1.25)),
-            score_min=float(rc.get("score_min", 0.30)))
+            score_min=float(rc.get("score_min", 0.30)),
+            det_score_min=float(rc.get("det_score_min", 0.20)),
+            box_hold_ms=float(rc.get("box_hold_ms", 400.0)),
+            box_grow=float(rc.get("box_grow", 1.25)))
         self.info = self.pipe.describe()
         print(f"[INFO] 手部后端 = RTMDet+RTMPose：{self.info}")
         self._last_ts_ms = 0
+        # RTMDet-nano 在"手贴近镜头 / 手部分出画 / 逆光"时会掉到 0.2 以下，
+        # 这时用 MediaPipe 出的框兜底，保证不会整帧不认识手。
+        self._mp = None
+        self._fallback_mp = bool(fallback_mp) and bool(rc.get("fallback_mp", True))
+        self.fallback_hits = 0
+
+    def _ensure_mp(self):
+        if self._mp is None and self._fallback_mp:
+            try:
+                from .detector import MediaPipeHandDetector
+                # 兜底用的 MediaPipe 只负责出框，不能再让它自己做 RTMPose 二次回归
+                c2 = dict(self.cfg)
+                c2["pose_refine"] = {**(self.cfg.get("pose_refine") or {}), "enabled": False}
+                self._mp = MediaPipeHandDetector(c2, base_dir=self._base_dir)
+            except Exception as exc:
+                print(f"[WARN] MediaPipe 兜底不可用：{exc}")
+                self._mp = None
+        return self._mp
+
+    def _box_from_points(self, pts: np.ndarray, grow: float = 1.5):
+        x1, y1 = pts[:, 0].min(), pts[:, 1].min()
+        x2, y2 = pts[:, 0].max(), pts[:, 1].max()
+        cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+        side = max(x2 - x1, y2 - y1) * grow
+        return (cx, cy, side)
 
     def detect(self, color_bgr: np.ndarray, timestamp_s: Optional[float] = None):
         from .types import LandmarkResult
         if color_bgr is None:
             return None
         pts, sc, box = self.pipe.infer(color_bgr)
+        if pts is None:
+            # ---- 兜底：MediaPipe 出框 + RTMPose 回归 ----
+            mp = self._ensure_mp()
+            if mp is not None:
+                try:
+                    lm = mp.detect(color_bgr, timestamp_s)
+                except Exception:
+                    lm = None
+                if lm is not None:
+                    p = np.asarray(lm.points_px, dtype=np.float32)[:, :2]
+                    if np.isfinite(p).all():
+                        bx = self._box_from_points(p)
+                        pts, sc = self.pipe.pose.infer_box(color_bgr, bx,
+                                                           score_min=self.pipe.score_min)
+                        if pts is not None:
+                            self.fallback_hits += 1
         if pts is None:
             return None
         # 左右手：用腕(0)→中指根(9) 与 腕(0)→拇指(1) 的叉积符号判断
@@ -147,23 +194,52 @@ class RTMDetHand:
 
 
 class RTMHandPipeline:
-    """检测（RTMDet）→ 回归（RTMPose）的完整手部链路。"""
+    """检测（RTMDet）→ 回归（RTMPose）的完整手部链路。
+
+    带"框保持"：RTMDet-nano 在真实场景（手贴近镜头、靠近人脸、手部分出画）上
+    分数常常只有 0.2~0.3，一旦低于阈值就会整帧检不到手，界面表现为"突然不认识手了"。
+    这里在本帧检测失败时，用上一帧成功的框（略放大）继续跑回归，让跟丢变成"看不见但仍跟踪"。
+    """
 
     def __init__(self, det_model: str, pose_model: str, device: str = "auto",
                  det_input=(320, 320), pose_input=(256, 256), pad_ratio: float = 1.25,
-                 score_min: float = 0.30):
-        self.det = RTMDetHand(det_model, device=device, input_size=det_input)
+                 score_min: float = 0.30, det_score_min: float = 0.20,
+                 box_hold_ms: float = 400.0, box_grow: float = 1.25):
+        self.det = RTMDetHand(det_model, device=device, input_size=det_input,
+                              score_thr=det_score_min)
         self.pose = RTMPoseHand(pose_model, device=device, input_size=pose_input)
         self.pad_ratio = float(pad_ratio)
         self.score_min = float(score_min)
+        self.box_hold_ms = float(box_hold_ms)
+        self.box_grow = float(box_grow)
+        self._last_box = None          # (x1,y1,x2,y2,score)
+        self._last_t = 0.0
+        self.last_hold = False         # 上一帧是否靠"框保持"活下来
+
+    def _grow(self, box, grow: float):
+        x1, y1, x2, y2, s = box
+        cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+        hw, hh = (x2 - x1) * 0.5 * grow, (y2 - y1) * 0.5 * grow
+        return (cx - hw, cy - hh, cx + hw, cy + hh, s)
 
     def infer(self, bgr: np.ndarray):
         """
         返回 (pts (21,2) 原图坐标, scores (21,), box (x1,y1,x2,y2,score)) 或 (None,None,None)
         """
+        import time
         box = self.det.detect(bgr)
-        if box is None:
-            return None, None, None
+        if box is not None:
+            self._last_box, self._last_t = box, time.perf_counter()
+            self.last_hold = False
+        else:
+            # 本帧没检到：如果上一帧的框还"新鲜"，放大一点继续跟
+            age = (time.perf_counter() - self._last_t) * 1000.0
+            if self._last_box is not None and age <= self.box_hold_ms:
+                box = self._grow(self._last_box, self.box_grow)
+                self.last_hold = True
+            else:
+                self.last_hold = False
+                return None, None, None
         x1, y1, x2, y2, s = box
         cx, cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
         side = max(x2 - x1, y2 - y1) * self.pad_ratio
@@ -326,8 +402,11 @@ class RTMPoseHand:
         py = y0i + ky / float(self.h) * ch
         pts_new = np.stack([px, py], axis=1).astype(np.float32)
 
-        ok = score >= float(score_min)
-        pts_new[~ok] = np.nan                   # 低置信点置 NaN，交给下游按"缺深度"处理
+        # 注意：**不要把低置信点置成 NaN**。SimCC 的 argmax 位置永远是有限值，
+        # 早期版本在这里写 pts_new[~ok] = np.nan，结果下游 "int(round(NaN))" 直接抛
+        # ValueError（cannot convert float NaN to integer），整帧 step 被丢弃，
+        # 界面表现为"完全识别不到手、wrist xyz: null"。低置信只通过 score 数组向下传，
+        # 由调用方决定要不要采信。
         return pts_new, score.astype(np.float32)
 
     # ------------------------------------------------------------------

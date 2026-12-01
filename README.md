@@ -875,4 +875,23 @@ curl.exe -L -o rtmdet.zip  https://download.openmmlab.com/mmpose/v1/projects/rtm
 1. **RTMDet 要 BGR，不是 RGB**。一开始按 RGB 归一化（`mean=[123.675,116.28,103.53]`），框明显偏小、`victory` 格直接检不到手。改成 BGR 均值 `[103.53,116.28,123.675]` 后六格全中。
 2. **ROI 应该由检测器给，不能由 MediaPipe 的点反推**。refine 模式下用 21 点算 bbox，握拳时 bbox 缩到掌心，橙点直接飘出拳头；`pad_ratio` 从 1.25 加到 1.6 只能缓解。这条直接促成了 `full` 模式。
 
+### 20.8 v1.6.1 修复："很多时候直接不认识手"
+
+现象：举着手，界面 `pose: unknown (0.00) / valid: 0/21 / wrist xyz: null`，右下角关节角全是 `-`，底栏一闪而过 `LSTEP: ... convert float NaN to integer`，`lm` 年龄一路涨到 100~200 ms。
+
+三个叠在一起的根因：
+
+1. **低置信点置 NaN，把整帧带崩（主因）**。`RTMPoseHand.infer_box` 原来写 `pts_new[~ok] = np.nan`，而 `depth_sampler` 里是 `int(round(float(u)))`——`int(round(nan))` 抛 `ValueError: cannot convert float NaN to integer`。异常发生在 `AsyncHandDetector._loop` 里，被 catch 后 `self._latest = None`，于是**每一帧都没有关键点**，`_latest_ts` 也不更新，`lm` 年龄就一直涨。这不是"检测不到手"，是"结果被异常清空了"。
+   - 修：SimCC 的 argmax 位置永远是有限值，低置信只通过 `scores` 往下传，不再置 NaN；`depth_sampler` 开头挡 `NaN/inf`（返回 invalid 而不是抛异常）；`overlay` 跳过非有限点，避免 `astype(int32)` 画出界。
+
+2. **RTMDet 阈值 0.30 对这台相机太紧**。实测真实画面（手贴近镜头、在脸侧、背景是窗帘/椅背）上 RTMDet-nano 的最高分只有 **0.24~0.28**，一直低于阈值 → 整帧检不到。离线六格图能到 0.67~0.85，所以之前离线测试看不出来。
+   - 修：`det_score_min` 默认 **0.20**，并加**框保持**：本帧检测失败时用上一帧成功的框放大 1.25× 继续回归（`box_hold_ms: 400`），跟丢不再等于立刻瞎。
+
+3. **跟丢后没有任何兜底**。`full` 模式把 MediaPipe 整个拆掉了，RTMDet 一失败就没第二条路。
+   - 修：`fallback_mp`（默认 true）。RTMDet 失败时临时用 MediaPipe 出框、再交给 RTMPose 回归。MediaPipe 实例是懒加载的，且构造时强制 `pose_refine.enabled=false`，只当"出框器"用，不会重复跑两遍回归。
+
+验证数字：`Log/gui_check4.png` 那帧原本 det 分 **0.24 → 检出**；把 `det_score_min` 人为调到 0.9 强制失败后，兜底路径返回 pose 分 0.79 / 0.42 / 0.58，全部有结果。
+
+界面上一眼判断是否健康：`pose:` 后面不是 `unknown (0.00)`、`valid: 21/21`、`lm` 年龄 **< 40 ms**、底栏没有 `LSTEP:`。四项里任何一项不对，就是上面三类问题之一。
+
 
