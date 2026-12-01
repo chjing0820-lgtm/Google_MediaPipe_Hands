@@ -37,6 +37,7 @@ DEFAULT = {
     "len_max_ratio": 0.25,  # 骨长相对先验突变 > 25% 视为换手，重置历史
     "reg": 0.02,            # 深度正则权重（小量纲下的小数）
     "max_dz_m": 0.06,       # 单帧单关节最大深度修正
+    "method": "analytic",   # analytic（默认，快）| descent（迭代，精度略高但慢）
 }
 
 
@@ -52,6 +53,7 @@ class FingerIK:
         self.max_ratio = float(s.get("ik_len_max_ratio", DEFAULT["len_max_ratio"]))
         self.reg = float(s.get("ik_reg", DEFAULT["reg"]))
         self.max_dz = float(s.get("ik_max_dz_m", DEFAULT["max_dz_m"]))
+        self.method = str(s.get("ik_method", DEFAULT["method"]))
         self._lens: Dict[str, deque] = {n: deque(maxlen=21) for n in FINGER_CHAINS}
         self.last_dbg: dict = {}
 
@@ -85,8 +87,40 @@ class FingerIK:
         c += self.reg * 1e-3 * float(np.sum((z - z0) ** 2))
         return c
 
+    def refine_chain_analytic(self, pts: np.ndarray, uv: np.ndarray,
+                              lens: np.ndarray) -> Optional[np.ndarray]:
+        """解析解：逐关节解一元二次方程，O(1) 无迭代（快、代价小）。"""
+        z0 = pts[1:, 2].copy()
+        if not np.isfinite(z0).all() or not np.isfinite(pts[0]).all():
+            return None
+        z = z0.copy()
+        prev = pts[0]
+        for k in range(3):
+            a, b = float(uv[k + 1, 0]), float(uv[k + 1, 1])
+            K = a * a + b * b + 1.0
+            M = a * prev[0] + b * prev[1] + prev[2]
+            C0 = float(np.dot(prev, prev)) - float(lens[k]) ** 2
+            Disc = M * M - K * C0
+            if Disc >= 0.0:
+                r = float(np.sqrt(Disc))
+                cands = [x for x in ((M - r) / K, (M + r) / K) if 0.15 <= x <= 1.8]
+                zz = min(cands, key=lambda x: abs(x - z0[k])) if cands else float(np.clip(M / K, 0.15, 1.8))
+            else:
+                zz = float(np.clip(M / K, 0.15, 1.8))
+            zz = float(np.clip(zz, z0[k] - self.max_dz, z0[k] + self.max_dz))
+            z[k] = zz
+            prev = np.array([a * zz, b * zz, zz], dtype=np.float64)
+        out = np.zeros((4, 3))
+        out[0] = pts[0]
+        for k in range(3):
+            out[k + 1] = [uv[k + 1, 0] * z[k], uv[k + 1, 1] * z[k], z[k]]
+        self.last_dbg = {"lens": lens.tolist(), "dz": (z - z0).tolist()}
+        return out
+
     def refine_chain(self, pts: np.ndarray, uv: np.ndarray, lens: np.ndarray) -> Optional[np.ndarray]:
         """返回 (4,3) 修正后的链，或 None（不采用）。"""
+        if self.method == "analytic":
+            return self.refine_chain_analytic(pts, uv, lens)
         z0 = pts[1:, 2].copy()
         if not np.isfinite(z0).all() or not np.isfinite(pts[0]).all():
             return None

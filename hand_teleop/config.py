@@ -68,6 +68,7 @@ DEFAULT_CONFIG = {
         "ik_len_max_ratio": 0.25,
         "ik_reg": 0.02,
         "ik_max_dz_m": 0.06,
+        "ik_method": "analytic",   # analytic（解析解，快）/ descent（坐标下降，慢）
     },
     # 时序平滑（可选，默认关闭以保证逐帧输出与规范完全一致）
     "smoothing": {
