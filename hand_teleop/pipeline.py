@@ -107,7 +107,9 @@ class TeleopPipeline:
             result = self.solver.null_result(gesture or "unknown")
         else:
             result = self.solver.solve(frame.depth_m, landmarks.points_px,
-                                       frame.intrinsics, gesture)
+                                       frame.intrinsics, gesture,
+                                       canned=getattr(landmarks, "canned", ""),
+                                       canned_score=float(getattr(landmarks, "canned_score", 0.0) or 0.0))
         if result.diag.get("gesture_conf") is not None and gesture is None:
             conf = float(result.diag["gesture_conf"])
         if self.use_async:

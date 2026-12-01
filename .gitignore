@@ -18,3 +18,4 @@ Log/*.log.txt
 # 临时产物
 *.tmp
 *.bak
+tools/_probe_*.py

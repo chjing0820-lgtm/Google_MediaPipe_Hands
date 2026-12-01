@@ -27,7 +27,9 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 
 from .depth_sampler import sample_all_landmarks, sample_depth_median
-from .gesture import classify_from_points3d
+from .gesture import classify_from_points3d, finger_detail
+from .handpose import (POSE_CLASSES, POSE_FINGERS, allowed_fingers, classify_handpose,
+                       pose_label)
 from .kinematics import (FINGER_CHAINS, FINGER_ORDER, WRIST, all_finger_angles,
                          backproject, wrist_pose)
 from .types import Intrinsics, LandmarkResult, TeleopResult
@@ -41,9 +43,12 @@ GESTURE_FINGERS = {
     "5_finger": ("thumb", "index", "middle", "ring", "pinky"),
     "unknown": (),
 }
+# 语义手势（手掌/握拳/OK/剪刀手…）也允许走手动指定
+GESTURE_FINGERS.update({k: v for k, v in POSE_FINGERS.items() if v})
 
 VALID_STATUS = ("ok", "gesture_unknown", "insufficient_depth")
-VALID_GESTURES = ("1_finger", "2_finger", "3_finger", "4_finger", "5_finger", "unknown")
+VALID_GESTURES = ("1_finger", "2_finger", "3_finger", "4_finger", "5_finger", "unknown") \
+    + tuple(p for p in POSE_CLASSES if p != "unknown")
 
 
 class TemporalSmoother:
@@ -107,7 +112,10 @@ class HandTeleopSolver:
         win = max(1, int(self.cfg.get("gesture", {}).get("temporal_window", 5)))
         self._ghist: "deque[str]" = deque(maxlen=win)
         self._gstable = "unknown"
+        self._phist: "deque[str]" = deque(maxlen=win)
+        self._pstable = "unknown"
         self._gwin = win
+        self._pose_on = bool((self.cfg.get("handpose") or {}).get("enabled", True))
 
     # ------------------------------------------------------------------
     # 步骤 1：深度查询（含边缘修复）
@@ -182,9 +190,19 @@ class HandTeleopSolver:
             self._gstable = best
         return self._gstable
 
+    def _stabilize_pose(self, raw: str) -> str:
+        """语义手势同样做多数投票（窗口与 gesture 一致）。"""
+        self._phist.append(raw)
+        need = min(len(self._phist), max(2, self._gwin // 2 + 1))
+        best, cnt = Counter(self._phist).most_common(1)[0]
+        if cnt >= need:
+            self._pstable = best
+        return self._pstable
+
     # ------------------------------------------------------------------
     def solve(self, depth_m: np.ndarray, landmarks_px: np.ndarray,
-              intrinsics: Intrinsics, gesture: Optional[str] = None) -> TeleopResult:
+              intrinsics: Intrinsics, gesture: Optional[str] = None,
+              canned: Optional[str] = None, canned_score: float = 0.0) -> TeleopResult:
         t0 = time.perf_counter()
         if gesture is not None and gesture not in VALID_GESTURES:
             gesture = "unknown"
@@ -211,25 +229,50 @@ class HandTeleopSolver:
         # ---- 步骤 3：五指关节角（invalid → None） ----
         angles = all_finger_angles(p3)
 
-        # ---- 手势：外部传入（ONNX/手动）或内部 3D 判定 ----
+        # ---- 手势：3D 指节几何（主）+ 官方 canned 分类器（辅） ----
         g_conf = 1.0
         g_raw = gesture
         g_detail: dict = {}
+        pose_info = {"pose": "unknown", "confidence": 0.0, "extended": [], "folded": [],
+                     "pinch_ratio": None, "reason": "manual", "source": "none",
+                     "canned": canned, "canned_score": canned_score}
+        pose_cls = "unknown"
         if gesture is None:
-            g_raw, g_conf, g_detail = classify_from_points3d(p3, self.cfg)
+            g_detail = finger_detail(p3, self.cfg)
+            legacy_raw, legacy_conf, _ = classify_from_points3d(p3, self.cfg, detail=g_detail)
+            if self._pose_on:
+                pose_info = classify_handpose(p3, pts, g_detail, self.cfg,
+                                              canned=canned, canned_score=canned_score)
+            pose_cls = self._stabilize_pose(pose_info["pose"])
+            if pose_cls != "unknown" and legacy_raw != "unknown":
+                g_raw = legacy_raw      # 能映射到规范 {n}_finger 时仍输出规范类别（兼容老下游）
+            elif pose_cls != "unknown":
+                g_raw = pose_cls        # 握拳/OK/捏合等规范外类别直接输出语义名
+            else:
+                g_raw = "unknown"
             gesture = self._stabilize_gesture(g_raw)
+            g_conf = float(pose_info["confidence"]) if pose_cls != "unknown" else float(legacy_conf)
         else:
             self._ghist.clear()
             self._gstable = gesture
+            self._phist.clear()
+            pose_cls = gesture if gesture in POSE_CLASSES else "unknown"
+            self._pstable = pose_cls
+            pose_info["pose"] = pose_cls
 
         # ---- 步骤 4：手势门控 ----
-        # 1_finger 是"只一根指"，具体哪根由 3D 判定给出；外部手动指定时输出五指全部角度
-        if gesture == "1_finger":
+        # 语义手势（OK/握拳/剪刀手…）优先，它比"伸了几根指"更精确；
+        # 1_finger 保留动态分支；外部手动指定时按 GESTURE_FINGERS 表。
+        single: list = []
+        if pose_cls != "unknown" and self._pose_on:
+            allowed = (allowed_fingers(pose_cls, pose_info.get("extended"))
+                       or GESTURE_FINGERS.get(gesture, ()))
+        elif gesture == "1_finger":
             single = [n for n, st in (g_detail or {}).items()
                       if isinstance(st, dict) and st.get("extended") and n in FINGER_ORDER]
             allowed = tuple(single) or tuple(FINGER_ORDER)
         else:
-            allowed = GESTURE_FINGERS[gesture]
+            allowed = GESTURE_FINGERS.get(gesture, ())
         finger_out = {name: (angles[name] if name in allowed else None)
                       for name in FINGER_ORDER}
 
@@ -268,6 +311,13 @@ class HandTeleopSolver:
 
         payload = {
             "gesture": gesture,
+            "hand_pose": {
+                "class": pose_cls,
+                "label": pose_label(pose_cls),
+                "confidence": round(float(pose_info.get("confidence", 0.0)), 3),
+                "fingers": list(allowed),
+                "source": str(pose_info.get("source", "geometry")),
+            },
             "wrist_pose": {
                 "position": (pos_out if pos_out is not None else
                              {"x": None, "y": None, "z": None}),
@@ -293,19 +343,34 @@ class HandTeleopSolver:
             "gesture_raw": g_raw,
             "gesture_conf": g_conf,
             "gesture_detail": g_detail,
+            "hand_pose": pose_cls,
+            "hand_pose_raw": pose_info.get("pose"),
+            "hand_pose_conf": pose_info.get("confidence"),
+            "hand_pose_reason": pose_info.get("reason"),
+            "hand_pose_source": pose_info.get("source"),
+            "extended": pose_info.get("extended"),
+            "folded": pose_info.get("folded"),
+            "pinch_ratio": pose_info.get("pinch_ratio"),
+            "canned": canned,
+            "canned_score": canned_score,
             "relaxed_points": relaxed,
             "solve_ms": (time.perf_counter() - t0) * 1000.0,
         }
         return TeleopResult(payload=payload, diag=diag)
 
     def solve_frame(self, frame, landmarks: LandmarkResult, gesture: Optional[str] = None) -> TeleopResult:
-        """便捷入口：直接吃 CameraFrame + LandmarkResult。"""
-        return self.solve(frame.depth_m, landmarks.points_px, frame.intrinsics, gesture)
+        """便捷入口：直接吃 CameraFrame + LandmarkResult（含官方 canned 结果）。"""
+        return self.solve(frame.depth_m, landmarks.points_px, frame.intrinsics, gesture,
+                          canned=getattr(landmarks, "canned", None),
+                          canned_score=float(getattr(landmarks, "canned_score", 0.0) or 0.0))
 
     def null_result(self, gesture: str = "unknown") -> TeleopResult:
         """未检测到手 / 无法解算时的规范输出（全 null）。"""
+        pose = gesture if gesture in POSE_CLASSES else "unknown"
         payload = {
             "gesture": gesture if gesture in VALID_GESTURES else "unknown",
+            "hand_pose": {"class": pose, "label": pose_label(pose), "confidence": 0.0,
+                          "fingers": [], "source": "none"},
             "wrist_pose": {"position": {"x": None, "y": None, "z": None},
                            "rotation_4x4": None},
             "finger_angles": {name: None for name in FINGER_ORDER},
@@ -313,7 +378,8 @@ class HandTeleopSolver:
             "status": "gesture_unknown" if gesture == "unknown" else "insufficient_depth",
         }
         return TeleopResult(payload=payload, diag={"points": [], "raw_angles": {},
-                                                   "gesture_conf": 0.0})
+                                                   "gesture_conf": 0.0,
+                                                   "hand_pose": pose})
 
     # ------------------------------------------------------------------
     @staticmethod

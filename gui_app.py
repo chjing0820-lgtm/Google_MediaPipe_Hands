@@ -32,13 +32,13 @@ sys.path.insert(0, ROOT)
 # 压到 ~15 fps（实测 16.3 → 29.9）。把切换间隔降到 0.5 ms，两条线程即可并发跑满。
 sys.setswitchinterval(0.0005)
 
-from hand_teleop import TeleopPipeline, load_config, validate_payload  # noqa: E402
+from hand_teleop import TeleopPipeline, load_config, validate_payload, VALID_GESTURES  # noqa: E402
 from hand_teleop.overlay import draw_depth_preview  # noqa: E402
 
 SNAP_DIR = os.path.join(ROOT, "snapshots")
 VIEW_W, VIEW_H = 720, 540
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
-GESTURES = ("1_finger", "2_finger", "3_finger", "4_finger", "5_finger", "unknown")
+GESTURES = tuple(VALID_GESTURES)
 
 
 class Worker(threading.Thread):
@@ -181,6 +181,15 @@ class App:
         ttk.Label(info, textvariable=self._info_text, justify=tk.LEFT,
                   wraplength=330, font=("Consolas", 9)).pack(anchor="w")
 
+        pf = ttk.LabelFrame(right, text="手势识别", padding=6)
+        pf.pack(side=tk.TOP, fill=tk.X, pady=6)
+        self._pose_text = tk.StringVar(value="-")
+        self._pose_sub = tk.StringVar(value="")
+        ttk.Label(pf, textvariable=self._pose_text,
+                  font=("Microsoft YaHei", 18, "bold")).pack(anchor="w")
+        ttk.Label(pf, textvariable=self._pose_sub,
+                  font=("Consolas", 9), foreground="#555").pack(anchor="w")
+
         table = ttk.LabelFrame(right, text="关节角 (deg)", padding=6)
         table.pack(side=tk.TOP, fill=tk.X, pady=6)
         cols = ("finger", "mcp", "pip", "dip")
@@ -262,10 +271,19 @@ class App:
                                 + f"\nintr: {step.frame.intrinsics}")
 
         errs = validate_payload(payload) if self._ui_tick % 10 == 1 else []
+        hp = payload.get("hand_pose") or {}
+        pose_cls = hp.get("class", "unknown")
+        pose_lab = hp.get("label", pose_cls)
+        self._pose_text.set(pose_lab)
+        self._pose_sub.set(
+            f"{pose_cls} · conf={float(hp.get('confidence', 0.0)):.2f}"
+            f" · fingers={'/'.join(hp.get('fingers') or []) or '-'}"
+            f" · src={hp.get('source', '-')}")
         single = (step.result.diag or {}).get("single_finger")
         extra = f" | single={single}" if single else ""
         self._status_text.set(
-            f"{payload['status']} | gesture={payload['gesture']}"
+            f"{payload['status']} | pose={pose_cls}"
+            f"({float(hp.get('confidence', 0.0)):.2f}) | gesture={payload['gesture']}"
             f"({step.gesture_conf:.2f}){extra} | valid={payload['valid_landmark_count']}/21"
             f" | fps={step.fps:.1f}" + (f" | SCHEMA:{errs}" if errs else ""))
 

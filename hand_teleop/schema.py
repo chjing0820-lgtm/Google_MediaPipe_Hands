@@ -20,6 +20,10 @@ from .solver import VALID_GESTURES, VALID_STATUS
 
 REQUIRED_TOP = ("gesture", "wrist_pose", "finger_angles", "valid_landmark_count", "status")
 REQUIRED_JOINTS = ("mcp", "pip", "dip")
+POSE_CLASSES = ("open_palm", "fist", "ok", "pinch", "victory", "pointing_up",
+                "pointing_down", "thumbs_up", "thumbs_down", "middle_finger",
+                "ring_finger", "pinky_finger", "iloveyou", "rock", "shaka", "gun",
+                "three_fingers", "four_fingers", "two_fingers", "unknown")
 
 
 def _is_num(x) -> bool:
@@ -97,6 +101,22 @@ def validate_payload(payload: dict) -> List[str]:
                     errs.append(f"{name}.{j} 超出 [0,180] 或非数值：{v}")
         if status == "gesture_unknown" and any(fa[name] is not None for name in FINGER_ORDER):
             errs.append("gesture_unknown 时所有手指角度必须为 null")
+
+    # ---- 语义手势（扩展字段，可选）----
+    hp = payload.get("hand_pose")
+    if hp is not None:
+        if not isinstance(hp, dict):
+            errs.append("hand_pose 结构错误")
+        else:
+            cls = hp.get("class")
+            if cls not in POSE_CLASSES:
+                errs.append(f"hand_pose.class 非法：{cls}")
+            conf = hp.get("confidence")
+            if not _is_num(conf) or not (0.0 <= float(conf) <= 1.0):
+                errs.append(f"hand_pose.confidence 非法：{conf}")
+            fingers = hp.get("fingers")
+            if not isinstance(fingers, (list, tuple)) or any(f not in FINGER_ORDER for f in fingers):
+                errs.append(f"hand_pose.fingers 非法：{fingers}")
 
     # ---- JSON 可序列化 ----
     try:

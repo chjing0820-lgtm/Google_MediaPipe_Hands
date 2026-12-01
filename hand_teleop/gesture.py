@@ -139,24 +139,34 @@ def _finger_state_3d(points3d: np.ndarray, chain, cfg3d: dict,
             "decisiveness": float(decisiveness)}
 
 
-def classify_from_points3d(points3d: np.ndarray, cfg: dict) -> Tuple[str, float, dict]:
-    """
-    3D 手势判定：统计伸直的手指数（拇指参与），2–5 → `{n}_finger`。
-
-    规范只定义了 2–5 指；本模块额外支持"只伸食指"→ `1_finger`（`gesture.allow_single_finger`
-    控制，默认开）：食指伸直、中指/无名指/小指至少 2 根判定为蜷曲，拇指状态不参与
-    （伸食指时拇指通常自然弯曲，强行要求会误判）。其余单指（如只伸拇指）仍为 unknown。
-    """
+def finger_detail(points3d: np.ndarray, cfg: dict) -> dict:
+    """五指伸直/蜷曲明细（3D 判据）。供 {n}_finger 与 handpose 共用，避免重复计算。"""
     cfg3d = cfg.get("gesture3d", DEFAULT_GESTURE3D)
     wrist = points3d[0]
     detail = {}
+    for name, chain in FINGER_CHAINS.items():
+        detail[name] = _finger_state_3d(points3d, chain, cfg3d, wrist=wrist,
+                                        is_thumb=(name == "thumb"))
+    return detail
+
+
+def classify_from_points3d(points3d: np.ndarray, cfg: dict,
+                           detail: Optional[dict] = None) -> Tuple[str, float, dict]:
+    """
+    3D 手势判定：统计伸直的手指数（拇指参与），2–5 → `{n}_finger`。
+
+    规范只定义了 2–5 指；本模块额外支持"只伸一根指"→ `1_finger`（`gesture.allow_single_finger`
+    控制，默认开）：恰好一根伸直、其余四指至少 3 根判为蜷曲，不限定是哪一根
+    （食指指人、拇指点赞、单独伸中指/无名指/小指都可以）。
+    """
+    cfg3d = cfg.get("gesture3d", DEFAULT_GESTURE3D)
+    detail = detail if detail is not None else finger_detail(points3d, cfg)
     extended_n = 0
     decided = 0
     dec_sum = 0.0
 
-    for name, chain in FINGER_CHAINS.items():
-        st = _finger_state_3d(points3d, chain, cfg3d, wrist=wrist, is_thumb=(name == "thumb"))
-        detail[name] = st
+    for name in FINGER_CHAINS:
+        st = detail.get(name)
         if st is None:
             continue
         decided += 1

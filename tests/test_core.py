@@ -261,8 +261,15 @@ def test_gesture_3d(cfg):
         depth2[vi - 2:vi + 3, ui - 2:ui + 3] = fist[k, 2]
     solver_fist = HandTeleopSolver(cfg)          # 独立实例，避开上一实例的投票历史
     res_fist = solver_fist.solve(depth2, px2, intr, None)
-    check("握拳 → unknown", res_fist.payload["gesture"] == "unknown",
+    check("握拳 → fist（语义手势，扩展类别）", res_fist.payload["gesture"] == "fist",
           res_fist.payload["gesture"])
+    check("握拳 → status=ok 且输出五指蜷曲角",
+          res_fist.payload["status"] == "ok"
+          and all(res_fist.payload["finger_angles"][n] is not None
+                  for n in ("thumb", "index", "middle", "ring", "pinky")),
+          str(res_fist.payload["status"]))
+    check("握拳 hand_pose 一致", res_fist.payload["hand_pose"]["class"] == "fist",
+          res_fist.payload["hand_pose"])
 
     # 单指伸出（任一根）→ 1_finger（规范外扩展，gesture.allow_single_finger 控制）
     for single_name in ("index", "middle", "ring", "pinky", "thumb"):
@@ -291,6 +298,81 @@ def test_gesture_3d(cfg):
     r_unknown = solver2.solve(depth2, px2, intr, None)
     check("手势多数投票抑制单帧抖动", r_unknown.payload["gesture"] == "5_finger",
           r_unknown.payload["gesture"])
+
+
+def test_handpose(cfg):
+    print("== 常用手势识别（几何规则 + 官方 canned 融合） ==")
+    from hand_teleop.handpose import classify_handpose, allowed_fingers
+    from hand_teleop.gesture import finger_detail
+    from hand_teleop.synthetic import build_hand
+
+    intr = Intrinsics(fx=600, fy=600, cx=320, cy=240)
+
+    def pose_of(bias=None, curl=0.95, move_thumb_to_index=False, canned=None, score=0.0):
+        hand = build_hand_local(curl) if bias is None else \
+            build_hand(curl, curl_bias=bias) + np.array([0.0, 0.0, 0.60])
+        if move_thumb_to_index:                 # 把拇指尖挪到食指尖 → 捏合
+            hand = hand.copy()
+            hand[4] = hand[8] + np.array([0.0, 0.0, 0.01])
+        px = np.stack([intr.fx * hand[:, 0] / hand[:, 2] + intr.cx,
+                       intr.fy * hand[:, 1] / hand[:, 2] + intr.cy], axis=1)
+        detail = finger_detail(hand, cfg)
+        return classify_handpose(hand, px, detail, cfg, canned=canned, canned_score=score)
+
+    cases = [
+        ("手掌", dict(bias={n: 0.02 for n in ("thumb", "index", "middle", "ring", "pinky")}, curl=0.95)),
+        ("握拳", dict(curl=0.95)),
+        ("剪刀手/Yeah", dict(bias={"index": 0.02, "middle": 0.02})),
+        ("竖大拇指", dict(bias={"thumb": 0.02})),
+        ("仅中指", dict(bias={"middle": 0.02})),
+        ("仅无名指", dict(bias={"ring": 0.02})),
+        ("仅小指", dict(bias={"pinky": 0.02})),
+        ("我爱你 ILY", dict(bias={"thumb": 0.02, "index": 0.02, "pinky": 0.02})),
+        ("摇滚", dict(bias={"index": 0.02, "pinky": 0.02})),
+        ("沙卡", dict(bias={"thumb": 0.02, "pinky": 0.02})),
+        ("手枪", dict(bias={"thumb": 0.02, "index": 0.02})),
+        ("三指", dict(bias={"index": 0.02, "middle": 0.02, "ring": 0.02})),
+        ("四指", dict(bias={"index": 0.02, "middle": 0.02, "ring": 0.02, "pinky": 0.02})),
+        ("OK", dict(curl=0.55, bias={"middle": 0.02, "ring": 0.02, "pinky": 0.02},
+                    move_thumb_to_index=True)),
+    ]
+    expected = {"手掌": "open_palm", "握拳": "fist", "剪刀手/Yeah": "victory",
+                "竖大拇指": "thumbs_up", "仅中指": "middle_finger",
+                "仅无名指": "ring_finger", "仅小指": "pinky_finger",
+                "我爱你 ILY": "iloveyou", "摇滚": "rock", "沙卡": "shaka",
+                "手枪": "gun", "三指": "three_fingers", "四指": "four_fingers",
+                "OK": "ok"}
+    for label, kw in cases:
+        got = pose_of(**kw)
+        want = expected[label]
+        ok = got["pose"] == want
+        if label == "竖大拇指" and got["pose"] in ("thumbs_up", "thumbs_down"):
+            ok = True                        # 合成手拇指朝向不固定，只验证"识别为竖拇指"
+        if label == "食指指上/下":
+            ok = got["pose"] in ("pointing_up", "pointing_down")
+        check(f"{label} → {want}", ok, f"{got['pose']} ({got['reason']})")
+        if want in ("ok", "pinch", "fist", "open_palm", "victory"):
+            check(f"{label} 输出手指表", len(allowed_fingers(got["pose"], got["extended"])) > 0,
+                  str(allowed_fingers(got["pose"], got["extended"])))
+
+    # 食指指人：只伸食指 → pointing_up/down
+    got_point = pose_of(bias={"index": 0.02})
+    check("食指指人 → pointing_up/down",
+          got_point["pose"] in ("pointing_up", "pointing_down"), got_point["pose"])
+
+    # 官方 canned 融合：几何判为握拳，canned 也是 Closed_Fist → source=fused 且置信度抬升
+    got_fused = pose_of(curl=0.95, canned="Closed_Fist", score=0.9)
+    check("canned 一致 → source=fused", got_fused["source"] == "fused", got_fused["source"])
+
+    # 几何判不出（手指不够）时，canned 高分可以单独采纳
+    weak = build_hand_local(0.95)
+    weak[8] = weak[8] + np.array([0.0, 0.03, 0.0])
+    px = np.stack([intr.fx * weak[:, 0] / weak[:, 2] + intr.cx,
+                   intr.fy * weak[:, 1] / weak[:, 2] + intr.cy], axis=1)
+    detail = {n: None for n in ("thumb", "index", "middle", "ring", "pinky")}
+    got_override = classify_handpose(weak, px, detail, cfg, canned="Open_Palm", canned_score=0.9)
+    check("几何无点 + canned 高分 → 采纳 canned",
+          got_override["pose"] == "open_palm", got_override["pose"])
 
 
 def test_gesture_heuristic():
@@ -352,6 +434,7 @@ def main():
     test_end_to_end(cfg)
     test_edge_repair(cfg)
     test_gesture_3d(cfg)
+    test_handpose(cfg)
     test_gesture_heuristic()
     test_null_result(cfg)
     print()

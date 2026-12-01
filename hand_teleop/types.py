@@ -61,6 +61,8 @@ class LandmarkResult:
     points_px: np.ndarray         # (21, 2) float32，彩色图像素坐标
     handedness: str = "Unknown"   # "Left" / "Right"
     score: float = 0.0
+    canned: str = ""              # MediaPipe 官方 canned 手势类别（None/Unknown/Closed_Fist…）
+    canned_score: float = 0.0     # 该 canned 类别的置信度
 
     def __post_init__(self):
         self.points_px = np.asarray(self.points_px, dtype=np.float32).reshape(NUM_LANDMARKS, 2)

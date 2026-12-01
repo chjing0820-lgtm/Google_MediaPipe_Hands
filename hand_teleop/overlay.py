@@ -62,9 +62,12 @@ def draw_overlay(img: np.ndarray, landmarks: Optional[LandmarkResult], payload: 
         cv2.circle(out, tuple(pts[0]), 9, (255, 255, 255), 2)
 
     # ---- 左上角状态 ----
+    hp = payload.get("hand_pose") or {}
+    pose_cls = str(hp.get("class", "unknown"))
+    pose_conf = float(hp.get("confidence", 0.0) or 0.0)
     lines = [
-        f"gesture: {payload.get('gesture')}   status: {payload.get('status')}",
-        f"valid pts: {payload.get('valid_landmark_count')}/21    fps: {fps:.1f}",
+        f"pose: {pose_cls} ({pose_conf:.2f})   gesture: {payload.get('gesture')}",
+        f"status: {payload.get('status')}   valid pts: {payload.get('valid_landmark_count')}/21   fps: {fps:.1f}",
     ]
     tail = []
     if (diag or {}).get("landmark_age_ms") is not None:

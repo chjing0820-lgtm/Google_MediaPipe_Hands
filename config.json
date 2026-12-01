@@ -28,14 +28,29 @@
   },
   "mediapipe": {
     "max_hands": 1,
+    "backend": "gesture",
     "model_path": "models/hand_landmarker.task",
+    "gesture_model_path": "models/gesture_recognizer.task",
     "min_detection_confidence": 0.5,
     "min_presence_confidence": 0.5,
     "min_tracking_confidence": 0.5,
-    "input_width": 320,
-    "input_height": 240,
+    "input_width": 0,
+    "input_height": 0,
     "async": true,
     "max_landmark_age_ms": 150
+  },
+  "handpose": {
+    "enabled": true,
+    "pinch_ratio": 0.55,
+    "pinch_index_out_min": 0.45,
+    "pinch_index_straightness_max": 0.85,
+    "fist_curl_deg": 100.0,
+    "fist_strong_straightness": 0.95,
+    "canned_enabled": true,
+    "canned_min_score": 0.55,
+    "canned_override_conf": 0.45,
+    "orientation_margin_px": 6.0,
+    "min_decided_fingers": 4
   },
   "gesture": {
     "engine": "geometry3d",
@@ -64,3 +79,5 @@
     "synthetic_invalid": []
   }
 }
+
+

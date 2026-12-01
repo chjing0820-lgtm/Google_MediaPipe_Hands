@@ -68,16 +68,34 @@ DEFAULT_CONFIG = {
         "max_hands": 1,
         "model_complexity": 1,
         "model_path": "models/hand_landmarker.task",
+        # gesture：GestureRecognizer（官方 18 类 canned 手势 + 同一套 21 点，推荐）
+        # landmarker：只用 HandLandmarker（无 canned 结果）
+        "backend": "gesture",
+        "gesture_model_path": "models/gesture_recognizer.task",
         "min_detection_confidence": 0.5,
         "min_presence_confidence": 0.5,
         "min_tracking_confidence": 0.5,
         # 检测输入降采样：640×480 → 320×240，检测耗时约减半，关键点再放大回原图
         # 置 0 表示按原始分辨率检测
-        "input_width": 320,
-        "input_height": 240,
+        "input_width": 0,
+        "input_height": 0,
         # 异步推理：推理线程独立，主循环只取最新结果（同步模式会把整条链路拖到 15 fps）
         "async": True,
         "max_landmark_age_ms": 150.0,
+    },
+    # 常用手势识别（见 handpose.py：3D 几何规则 + 官方 canned 分类器融合）
+    "handpose": {
+        "enabled": True,
+        "pinch_ratio": 0.55,          # 拇指尖-食指尖距离/手部尺度 ≤ 该值 → 捏合类
+        "pinch_index_out_min": 0.45,  # 捏合时食指指尖离自己 MCP 的最小伸出度
+        "pinch_index_straightness_max": 0.85,  # 食指太直（指人）就不算捏合
+        "fist_curl_deg": 100.0,       # 四指中位弯曲角 ≥ 该值 → 握拳
+        "fist_strong_straightness": 0.95,  # 有手指"明确伸直"时不判握拳
+        "canned_enabled": True,       # 是否用官方 canned 结果做第二判据
+        "canned_min_score": 0.55,     # 官方结果单独采纳的最低分
+        "canned_override_conf": 0.45, # 几何置信度低于该值时才允许被官方结果覆盖
+        "orientation_margin_px": 6.0, # 指尖相对指节的上下最小像素差
+        "min_decided_fingers": 4,     # 至少几根指能判才出手势
     },
     # 手势分类
     "gesture": {
@@ -141,3 +159,5 @@ def load_config(path: str | None = None) -> dict:
 def save_config(cfg: dict, path: str):
     with open(path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+

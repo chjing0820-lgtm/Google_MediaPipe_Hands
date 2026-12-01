@@ -45,11 +45,13 @@ Google_MediaPipe_Hands/
 ├─ gui_app.py                   # Tkinter 上位机
 ├─ run_gui.bat / run_cli.bat / run_demo.bat / run_tests.bat
 ├─ models/hand_landmarker.task  # MediaPipe 手部模型（7.4 MB，已随项目提供）
+├─ models/gesture_recognizer.task # 官方手势分类模型（8.0 MB）
 ├─ hand_teleop/
 │  ├─ config.py                 # 默认参数 + 硬约束校验
 │  ├─ types.py                  # Intrinsics / CameraFrame / LandmarkResult / TeleopResult
 │  ├─ camera.py                 # Gemini2 采集（硬件 D2C、mm→m、逐帧内参）
-│  ├─ detector.py               # MediaPipe Tasks HandLandmarker
+│  ├─ detector.py               # MediaPipe GestureRecognizer（默认）/ HandLandmarker
+│  ├─ handpose.py               # 语义手势识别（19 类，3D 几何 + 官方 canned 融合）
 │  ├─ gesture.py                # 手势分类（ONNX 插件 + 几何回退）
 │  ├─ depth_sampler.py          # 步骤1：5×5 中值深度
 │  ├─ kinematics.py             # 步骤2/3/5：反投影、关节角、腕部旋转矩阵
@@ -62,8 +64,9 @@ Google_MediaPipe_Hands/
 │  ├─ offline_demo.py           # 离线演示（打印 JSON + 存图到 Log/）
 │  ├─ capture_dataset.py        # 采集手势数据集（训练分类网络用）
 │  ├─ compare_gesture_2d_3d.py  # 2D 旧判据 vs 3D 新判据对比图（真实手照片）
+│  ├─ check_handpose.py         # 离线语义手势验证（照片 → 类别，出对照图）
 │  └─ window_shot.py            # 窗口截图（开发自检）
-├─ tests/test_core.py           # 67 项算法自检（无相机、无 GUI 依赖）
+├─ tests/test_core.py           # 90 项算法自检（无相机、无 GUI 依赖）
 ├─ snapshots/                   # GUI 快照输出
 └─ Log/                         # 离线演示与自检图片
 ```
@@ -103,7 +106,7 @@ cd /d D:\WorkFiles\Orbbec_Gemini2\Google_MediaPipe_Hands
 run_tests.bat
 ```
 
-期望输出以 `全部通过` 结尾，覆盖：深度 5×5 中值/8 像素下限/0.2–1.5 m 范围、反投影、关节角定义、手势门控、旋转矩阵正交性与 det=+1、JSON 规范、合成手端到端精度（3D < 3 mm、角度 < 1.5°）、unknown / insufficient_depth 分支。
+期望输出以 `全部通过` 结尾（当前 90 项），覆盖：深度 5×5 中值/8 像素下限/0.2–1.5 m 范围、反投影、关节角定义、手势门控、单指（任意一指）、语义手势（手掌/握拳/剪刀手/竖拇指/中指/OK/ILY/摇滚/沙卡/手枪/三指/四指）、旋转矩阵正交性与 det=+1、JSON 规范、合成手端到端精度（3D < 3 mm、角度 < 1.5°）、unknown / insufficient_depth 分支。
 
 **第 2 步：合成数据端到端（不需要相机）**
 
@@ -131,6 +134,14 @@ run_cli.bat                      :: 相机 + 预览窗口
 ```bat
 run_gui.bat
 ```
+
+**第 5 步：语义手势离线验证（不需要相机）**
+
+```bat
+.venv\Scripts\python.exe tools\check_handpose.py
+```
+
+用项目 `Log\` 下的手型照片跑"检测 → 平面深度 → 手势判定"，打印类别并拼出 `Log\handpose_samples.jpg`。注意它用 0.60 m 平面深度替代真实深度，只验证"关键点 → 手势"这一段；食指正对镜头这类透视缩短的情况在真机上会更准。
 
 ---
 
@@ -163,6 +174,11 @@ run_gui.bat
 ```json
 {
   "gesture": "5_finger",
+  "hand_pose": {
+    "class": "open_palm", "label": "手掌", "confidence": 1.0,
+    "fingers": ["thumb", "index", "middle", "ring", "pinky"],
+    "source": "fused"
+  },
   "wrist_pose": {
     "position": {"x": 0.01, "y": -0.03, "z": 0.5997},
     "rotation_4x4": [[-0.998, -0.054, 0.001, 0.01],
@@ -184,6 +200,12 @@ run_gui.bat
 
 | 字段 | 语义 |
 |---|---|
+| `gesture` | 规范手势类别，保持 `{n}_finger` 口径不变；握拳/捏合/OK 这类规范里没有的手型才输出语义名 |
+| `hand_pose.class` | 语义手势类别（19 类，见第 13 节），`unknown` 时 `fingers=[]` |
+| `hand_pose.label` | 该类别的中文名（GUI 大字面板用的就是它） |
+| `hand_pose.confidence` | 0–1，几何与官方 canned 一致时会 +0.1（上限 0.99） |
+| `hand_pose.fingers` | 这类手势允许参与指令的手指；三/四/二指类给的是实际伸出的指 |
+| `hand_pose.source` | `geometry` / `canned` / `fused` / `none`，便于排查是哪一路判出来的 |
 | `wrist_pose.position` | 关键点 0 的相机坐标 XYZ，单位 m，精度 0.1 mm |
 | `wrist_pose.rotation_4x4` | 列向量 `[x y z]`：`y`=腕→中指MCP，`z`=掌面法向 `(0-5)×(0-17)`，`x=y×z`；右手系、det=+1，可直接做手眼外参 `T_base_hand = T_base_cam @ R` |
 | `finger_angles.*` | 三关节弯曲角，度，`θ = 180° − angle(BA,BC)`，伸直=0；`null` = 该指未被手势要求输出或关键点 invalid |
@@ -195,7 +217,7 @@ run_gui.bat
 
 > 规范里只有 2–5 指；`1_finger` 是本模块的**扩展类别**，由 `gesture.allow_single_finger`（默认开）控制：**任意一根**伸直 + 其余四指中至少 3 根判为蜷曲。所以食指指人、拇指点赞、单独翘中指/无名指/小指都能判出来，具体是哪根看 `finger_angles` 里唯一非 null 的那一项。若上位机严格只接受规范五类，把该开关置 `false` 即可回退。
 
-每帧还带一份 `diag`（不进 JSON）：逐点 `u,v,z,有效邻域像素数,xyz`、原始五指角（未门控）、内参与解算耗时——上位机与日志用。
+每帧还带一份 `diag`（不进 JSON）：逐点 `u,v,z,有效邻域像素数,xyz`、原始五指角（未门控）、`hand_pose` / `hand_pose_conf` / `hand_pose_reason` / `hand_pose_source` / `extended` / `folded` / `pinch_ratio` / `canned` / `canned_score`、内参与解算耗时——上位机与日志用。
 
 ---
 
@@ -236,6 +258,8 @@ finally:
 2. 训练任意小网络（MLP/1D-CNN 均可），5 类输出顺序必须为 `2_finger, 3_finger, 4_finger, 5_finger, unknown`。
 3. 导 ONNX，在 `config.json` 填 `"gesture": {"onnx_model": "models/gesture.onnx", "mode": "auto"}`，并 `pip install onnxruntime`。
 4. 输入维度 63 或 42（仅 x,y）都支持；输出 logits 或 softmax 均可，最大概率 < 0.5 判 `unknown`。
+
+**但常见手型不必自己训**：项目默认后端已换成 MediaPipe 官方 `GestureRecognizer`，它自带 18 类 canned 手势，与 3D 几何规则融合后覆盖 19 类（第 13 节）。只有在需要识别自定义手型（比如给机械手定义的专用夹具手势）时，才值得走上面的训练流程。
 
 ---
 
@@ -321,7 +345,7 @@ finally:
 
 手靠近/背景复杂时单帧 60 ms+，同步调用会把相机取帧和界面刷新一起拖慢。
 → 新增 `AsyncHandDetector`：推理跑独立线程，主循环只"提交最新帧 + 取最新结果"，旧帧直接丢弃；结果年龄超过 `mediapipe.max_landmark_age_ms`（默认 150 ms）按"无手"处理。主循环稳定 30 fps，控制延迟 ≈ 一帧推理（30–60 ms）。
-→ 检测输入降到 `320×240`（`mediapipe.input_width/height`），归一化坐标按原图尺寸放大；实测单帧 8.6 → 6.6 ms。
+→ 检测输入分辨率实测对比：320×240 10.9 ms、480×360 9.6 ms、640×480 9.9 ms、原图 8.7 ms——缩小没有收益（GestureRecognizer 自带 letterbox），所以 `mediapipe.input_width/height` 保持 `0`（原分辨率，精度最高），非 4:3 的图片在 `detector._prepare()` 里补黑边后坐标再反算回原图。
 
 **③ 彩色流停帧（USB2.0 固件侧）**
 
@@ -337,3 +361,92 @@ finally:
 | `camera.auto_restart` | `true` | 停帧/低帧率自动重启取流 |
 
 **相机彻底停住（0.3 fps 以下、重启也无效）时，最快的办法是拔插一次 USB**——这是 USB2.0 + Gemini 2 的固件侧问题，SDK 里没有可靠的软复位（`device.timestamp_reset()` 会报 `Property not writable`，`device.reboot()` 会让设备重新枚举、程序必须重连）。
+
+---
+
+## 13. 常用手势识别（包版本 1.1.0）
+
+关键点链路已经很准，所以手势识别**不重训网络**，而是在"21 点 3D 坐标"上做几何判定，再与 MediaPipe 官方 canned 分类器融合。这是工业界最常用的两条路子（rule-based on landmarks + pretrained classifier），代价小、可解释、可调参。
+
+### 13.1 识别类别（19 类）
+
+| class | 中文 | 判据要点 | 参与指令的手指 |
+|---|---|---|---|
+| `open_palm` | 手掌 | 五指都伸直 | 五指 |
+| `fist` | 握拳 | 四指中位弯曲 ≥ 100°，且无明确伸直指 | 五指（输出蜷曲角） |
+| `ok` | OK | 拇指尖-食指尖距离/掌宽 ≤ 0.55，食指不伸直，中指/无名指/小指至少 2 根伸直 | thumb + index |
+| `pinch` | 捏合 | 同上，但其余三指基本蜷曲（compact ≥ 0.72） | thumb + index |
+| `victory` | 剪刀手 / Yeah | 食指+中指伸直，无名指+小指蜷曲 | index + middle |
+| `pointing_up` | 食指指上 | 仅食指伸直，指尖高于 PIP | index |
+| `pointing_down` | 食指指下 | 仅食指伸直，指尖低于 PIP | index |
+| `thumbs_up` | 竖大拇指（点赞） | 仅拇指伸直且指尖向上 | thumb |
+| `thumbs_down` | 倒竖大拇指 | 仅拇指伸直且指尖向下 | thumb |
+| `middle_finger` | 竖中指 | 仅中指伸直 | middle |
+| `ring_finger` | 单伸无名指 | 仅无名指伸直 | ring |
+| `pinky_finger` | 单伸小指 | 仅小指伸直 | pinky |
+| `iloveyou` | 我爱你（ILY） | 拇指+食指+小指伸直 | thumb + index + pinky |
+| `rock` | 摇滚 | 食指+小指伸直 | index + pinky |
+| `shaka` | 沙卡（打电话） | 拇指+小指伸直 | thumb + pinky |
+| `gun` | 手枪 | 拇指+食指伸直，其余蜷曲 | thumb + index |
+| `three_fingers` | 三指 | 恰好三根伸直（不含拇指的常规三指） | 实际伸出指 |
+| `four_fingers` | 四指 | 恰好四根伸直 | 实际伸出指 |
+| `two_fingers` | 两指（非剪刀手） | 恰好两根伸直但不像 V | 实际伸出指 |
+| `unknown` | 未识别 | 判定点不足 / 明显矛盾 | 空 |
+
+"手指伸出几根"这件事**任意一根都成立**：只伸中指、无名指、小指都能判成对应的单指手势，不再是"只有食指管用"。
+
+### 13.2 判定流程
+
+1. **手部尺度**：`scale = max(|P5-P17|, 0.6*|P0-P9|)`。握拳时掌宽被压小，单用 `|P5-P17|` 会把距离比值放大 5–7 倍，所以取双尺度上限。
+2. **逐指状态**：每根指用三段指节的弯曲角 + 伸直度（`straightness`）+ 朝向（指尖相对 PIP 的像素高度）判 `extended / folded / unknown`。
+3. **规则树**：先看 `ext==0`（握拳）→ 再看拇指-食指捏合距离（OK / pinch）→ 再看伸直集合与朝向（单指按朝上/朝下分、双指按 V 形分）→ 最后落到三/四/二指。
+4. **官方 canned 融合**：`GestureRecognizer` 自带 18 类，项目映射 7 类（`Closed_Fist / Open_Palm / Pointing_Up / Thumb_Up / Thumb_Down / Victory / ILY`）。
+   - 几何与 canned 一致 → `source=fused`，置信度 +0.1；
+   - 几何 unknown，或几何置信度 < `canned_override_conf`（0.45）而 canned ≥ `canned_min_score`（0.55）→ 采纳 canned；
+   - 两者矛盾 → **以 3D 几何为准**（深度信息比 2D 分类器可靠）；
+   - 判定点不足（`decided < min_decided_fingers`=4）时，同样允许 canned 高分兜底。
+5. **时序投票**：`solver` 保留最近若干帧的类别直方图（`_phist/_pstable`），连续同类别才切换，抑制单帧抖动。
+
+`GestureRecognizer` 与 `HandLandmarker` 的 21 点实测**完全一致**（逐点差 0.00 px），所以换成前者只多花 1–2 ms，canned 结果是"白送"的。
+
+### 13.3 参数（`config.json` → `handpose`）
+
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `enabled` | `true` | 关掉则只输出 `{n}_finger` |
+| `pinch_ratio` | `0.55` | 拇指尖-食指尖距离 / 手部尺度，小于它算捏合类 |
+| `pinch_index_out_min` | `0.45` | 捏合时食指指尖离自己 MCP 的最小伸出度（防止把"指人"误判成捏合） |
+| `pinch_index_straightness_max` | `0.85` | 食指太直就不算捏合 |
+| `fist_curl_deg` | `100.0` | 四指中位弯曲角阈值 |
+| `fist_strong_straightness` | `0.95` | 有手指"明确伸直"时不判握拳 |
+| `canned_enabled` | `true` | 是否启用官方 canned 第二判据 |
+| `canned_min_score` | `0.55` | canned 单独采纳的最低分 |
+| `canned_override_conf` | `0.45` | 几何置信度低于它才允许被 canned 覆盖 |
+| `orientation_margin_px` | `6.0` | 指尖相对指节的上下最小像素差（判朝上/朝下） |
+| `min_decided_fingers` | `4` | 至少几根指能判才出手势 |
+
+`mediapipe` 段对应的两个新键：`backend`（`gesture` 默认 / `landmarker` 回退）、`gesture_model_path`（`models/gesture_recognizer.task`）。
+
+### 13.4 实测（真实照片 + 平面深度 0.60 m）
+
+`tools\check_handpose.py` 结果（`Log\handpose_samples.jpg`）：
+
+| 样本 | 结果 | 说明 |
+|---|---|---|
+| 张开手掌 | `open_palm` 1.00 | canned `Open_Palm` 同向 |
+| 剪刀手 | `victory` 0.96 | canned `Victory` 同向 |
+| 握拳 | `fist` 0.93 | canned 返回 `None`，几何独立判对 |
+| OK | `ok` 0.88 | canned 返回 `None`，几何判对 |
+| 食指指人（正对镜头） | `thumbs_up` ✗ | 平面深度下食指沿光轴被透视缩短、其余指折叠，几何退化成"仅拇指" |
+| 侧向点赞 | `iloveyou` ✗ | 侧视角下 MediaPipe 把食指/小指给成伸直，属关键点误差，不是规则问题 |
+
+这两例在**真机深度**下应该恢复（3D 里食指是沿 Z 方向伸出，不会被压成短指节）；照片验证只覆盖"2D 关键点 → 手势"这一段，不能替代真机。
+
+**性能**：真机 `main.py --source camera` 稳定 30 fps（首帧因模型加载有一次性开销），单帧推理约 9–10 ms，GUI 后台线程 31 fps。
+
+### 13.5 GUI / CLI
+
+- GUI 右侧新增"手势识别"面板：中文大字 + `class · conf · fingers · src`；状态栏 `pose=`。
+- 叠加图首行：`pose: open_palm (1.00) gesture: 5_finger`。
+- 命令行：`main.py --quiet` 每行追加 `pose=`；`--gesture` 可选值为规范 6 类 + 19 个语义类。
+- `hand_pose` 是**新增字段**，`gesture` 仍是规范 `{n}_finger`，旧的 JSON 解析方不用改；要用语义手势就订阅 `hand_pose`。

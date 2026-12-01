@@ -23,9 +23,18 @@ import numpy as np
 from .types import LandmarkResult
 
 DEFAULT_MODEL = os.path.join("models", "hand_landmarker.task")
+DEFAULT_GESTURE_MODEL = os.path.join("models", "gesture_recognizer.task")
 
 
 class MediaPipeHandDetector:
+    """
+    backend = "gesture"（默认）：MediaPipe GestureRecognizer —— 官方 canned 手势
+    分类器 + 同一套 21 点（实测与 HandLandmarker 输出完全一致），等于"白送"
+    18 类官方手势结果，耗时几乎相同。
+
+    backend = "landmarker": 只用 HandLandmarker（旧链路，无 canned 结果）。
+    """
+
     def __init__(self, cfg: dict, base_dir: Optional[str] = None):
         mp_cfg = cfg.get("mediapipe", {})
         self.max_hands = int(mp_cfg.get("max_hands", 1))
@@ -34,6 +43,7 @@ class MediaPipeHandDetector:
         self.min_track = float(mp_cfg.get("min_tracking_confidence", 0.5))
         self.in_w = int(mp_cfg.get("input_width", 320) or 0)
         self.in_h = int(mp_cfg.get("input_height", 240) or 0)
+        self.backend = str(mp_cfg.get("backend", "gesture") or "gesture").lower()
 
         model = str(mp_cfg.get("model_path") or DEFAULT_MODEL)
         if not os.path.isabs(model) and base_dir:
@@ -44,21 +54,59 @@ class MediaPipeHandDetector:
                 "请从 https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
                 "hand_landmarker/float16/1/hand_landmarker.task 下载到 models/ 目录")
 
+        ge_model = str(mp_cfg.get("gesture_model_path") or DEFAULT_GESTURE_MODEL)
+        if not os.path.isabs(ge_model) and base_dir:
+            ge_model = os.path.join(base_dir, ge_model)
+
         import mediapipe as mp
         from mediapipe.tasks import python as mp_tasks
         from mediapipe.tasks.python import vision
 
         self._mp = mp
-        opts = vision.HandLandmarkerOptions(
-            base_options=mp_tasks.BaseOptions(model_asset_path=model),
-            running_mode=vision.RunningMode.VIDEO,
-            num_hands=self.max_hands,
-            min_hand_detection_confidence=self.min_det,
-            min_hand_presence_confidence=self.min_presence,
-            min_tracking_confidence=self.min_track,
-        )
-        self._landmarker = vision.HandLandmarker.create_from_options(opts)
+        base = mp_tasks.BaseOptions
+        if self.backend == "gesture" and os.path.exists(ge_model):
+            opts = vision.GestureRecognizerOptions(
+                base_options=base(model_asset_path=ge_model),
+                running_mode=vision.RunningMode.VIDEO,
+                num_hands=self.max_hands,
+                min_hand_detection_confidence=self.min_det,
+                min_hand_presence_confidence=self.min_presence,
+                min_tracking_confidence=self.min_track,
+            )
+            self._gesture = vision.GestureRecognizer.create_from_options(opts)
+            self._landmarker = None
+        else:
+            if self.backend == "gesture":
+                print(f"[WARN] 未找到 {ge_model}，回退 HandLandmarker（无 canned 手势）")
+            opts = vision.HandLandmarkerOptions(
+                base_options=base(model_asset_path=model),
+                running_mode=vision.RunningMode.VIDEO,
+                num_hands=self.max_hands,
+                min_hand_detection_confidence=self.min_det,
+                min_hand_presence_confidence=self.min_presence,
+                min_tracking_confidence=self.min_track,
+            )
+            self._landmarker = vision.HandLandmarker.create_from_options(opts)
+            self._gesture = None
         self._last_ts_ms = 0
+
+    def _prepare(self, color_bgr: np.ndarray):
+        """
+        缩放检测输入。保持长宽比做 letterbox（补黑边），而不是直接拉伸——
+        非 4:3 输入被拉伸后官方手势分类器会明显变差（实测 Open_Palm/Victory 都掉到 None）。
+        返回 (small, back) ，back(nx, ny) 把归一化坐标映射回原图。
+        """
+        h, w = color_bgr.shape[:2]
+        iw, ih = self.in_w, self.in_h
+        if iw <= 0 or ih <= 0 or (w == iw and h == ih):
+            return color_bgr, (lambda nx, ny: (nx * w, ny * h))
+        scale = min(iw / float(w), ih / float(h))
+        nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+        small = np.zeros((ih, iw, 3), dtype=color_bgr.dtype)
+        pad_x, pad_y = (iw - nw) // 2, (ih - nh) // 2
+        small[pad_y:pad_y + nh, pad_x:pad_x + nw] = cv2.resize(
+            color_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+        return small, (lambda nx, ny: ((nx * iw - pad_x) / scale, (ny * ih - pad_y) / scale))
 
     def detect(self, color_bgr: np.ndarray, timestamp_s: Optional[float] = None) -> Optional[LandmarkResult]:
         if color_bgr is None:
@@ -66,11 +114,8 @@ class MediaPipeHandDetector:
         h, w = color_bgr.shape[:2]
 
         # 降采样检测：MediaPipe 的手部 landmark 模型以裁剪区域为输入，
-        # 320×240 足够稳定，耗时约减半；归一化坐标对两张图比例一致，可直接放大回原图。
-        if self.in_w > 0 and self.in_h > 0 and (w != self.in_w or h != self.in_h):
-            small = cv2.resize(color_bgr, (self.in_w, self.in_h), interpolation=cv2.INTER_AREA)
-        else:
-            small = color_bgr
+        # 320×240 足够稳定，耗时约减半；归一化坐标再映射回原图（含 letterbox 黑边补偿）。
+        small, back = self._prepare(color_bgr)
 
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
@@ -80,25 +125,37 @@ class MediaPipeHandDetector:
         ts_ms = max(ts_ms, self._last_ts_ms + 1)
         self._last_ts_ms = ts_ms
 
-        res = self._landmarker.detect_for_video(mp_img, ts_ms)
+        if self._gesture is not None:
+            res = self._gesture.recognize_for_video(mp_img, ts_ms)
+        else:
+            res = self._landmarker.detect_for_video(mp_img, ts_ms)
         if not res.hand_landmarks:
             return None
 
         lm = res.hand_landmarks[0]
-        # 归一化坐标对降采样图与全尺寸图是同一比例，直接乘原图宽高
-        pts = np.array([[p.x * w, p.y * h] for p in lm], dtype=np.float32)
+        pts = np.array([back(p.x, p.y) for p in lm], dtype=np.float32)
         label, score = "Unknown", 0.0
         if res.handedness:
             cats = res.handedness[0]
             if cats:
                 label, score = str(cats[0].category_name), float(cats[0].score)
-        return LandmarkResult(points_px=pts, handedness=label, score=score)
+
+        canned, canned_score = "", 0.0
+        if self._gesture is not None and getattr(res, "gestures", None):
+            gs = res.gestures[0]
+            if gs:
+                canned = str(gs[0].category_name)
+                canned_score = float(gs[0].score)
+        return LandmarkResult(points_px=pts, handedness=label, score=score,
+                              canned=canned, canned_score=canned_score)
 
     def close(self):
-        try:
-            self._landmarker.close()
-        except Exception:
-            pass
+        for obj in (self._gesture, self._landmarker):
+            try:
+                if obj is not None:
+                    obj.close()
+            except Exception:
+                pass
 
 
 class AsyncHandDetector:

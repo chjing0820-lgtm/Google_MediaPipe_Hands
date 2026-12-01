@@ -25,7 +25,7 @@ import cv2
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-from hand_teleop import TeleopPipeline, load_config, validate_payload  # noqa: E402
+from hand_teleop import TeleopPipeline, load_config, validate_payload, VALID_GESTURES  # noqa: E402
 
 
 def parse_args():
@@ -37,9 +37,8 @@ def parse_args():
     p.add_argument("--frames", type=int, default=0, help="处理帧数上限，0 = 不限")
     p.add_argument("--every", type=int, default=1, help="每 N 帧打印一次 JSON")
     p.add_argument("--log", default="", help="JSONL 输出路径")
-    p.add_argument("--gesture", choices=["1_finger", "2_finger", "3_finger", "4_finger",
-                                        "5_finger", "unknown"], default=None,
-                   help="手动手势（覆盖分类网络）")
+    p.add_argument("--gesture", choices=list(VALID_GESTURES), default=None,
+                   help="手动手势（覆盖自动识别）")
     p.add_argument("--quiet", action="store_true", help="不打印 JSON，只打印状态行")
     return p.parse_args()
 
@@ -95,8 +94,10 @@ def main() -> int:
             if not args.quiet and n % max(args.every, 1) == 0:
                 print(json.dumps(payload, ensure_ascii=False))
             elif args.quiet:
+                hp = payload.get("hand_pose") or {}
                 sys.stdout.write(f"\r{payload['status']:<18} valid={payload['valid_landmark_count']:>2} "
-                                 f"gesture={payload['gesture']:<10} fps={step.fps:5.1f}")
+                                 f"pose={str(hp.get('class')):<13} gesture={payload['gesture']:<10} "
+                                 f"fps={step.fps:5.1f}")
                 sys.stdout.flush()
 
             if args.show:
