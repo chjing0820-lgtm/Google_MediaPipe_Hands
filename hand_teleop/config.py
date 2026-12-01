@@ -179,6 +179,12 @@ DEFAULT_CONFIG = {
         "synthetic_speed": 1.0,
         "synthetic_invalid": [],  # 演示无效关键点，例如 [20]
     },
+    # Windows 低延迟运行时（见 hand_teleop/winperf.py；high_perf=false 完全不碰系统设置）
+    "runtime": {
+        "high_perf": True,           # 退出 Win11 效率模式 EcoQoS + 提进程优先级
+        "bind_pcores": True,         # 采集/推理线程绑 P-core（大小核平台）
+        "worker_priority": "above_normal",   # normal / above_normal / high / highest
+    },
 }
 
 GESTURE_CLASSES = ("2_finger", "3_finger", "4_finger", "5_finger", "unknown")

@@ -175,6 +175,7 @@ class AsyncHandDetector:
 
     def __init__(self, cfg: dict, base_dir: str):
         import threading
+        self.cfg = cfg
         self._sync = MediaPipeHandDetector(cfg, base_dir=base_dir)
         mp_cfg = cfg.get("mediapipe", {})
         self.max_stale_ms = float(mp_cfg.get("max_landmark_age_ms", 150.0))
@@ -194,6 +195,12 @@ class AsyncHandDetector:
 
     # ------------------------------------------------------------------
     def _loop(self):
+        # 推理线程绑 P-core 并提优先级（大小核平台上避免被调度到 E-core 导致偶发长尾）
+        try:
+            from . import winperf
+            self._perf = winperf.bind_thread_pcores(self.cfg)
+        except Exception:
+            self._perf = {}
         while self._run:
             with self._lock:
                 if self._pending is None:

@@ -56,6 +56,12 @@ def main() -> int:
     if args.ik:
         cfg.setdefault("solver", {})["ik_refine"] = (args.ik == "on")
 
+    from hand_teleop import winperf
+    try:
+        print(f"[runtime] {winperf.apply(cfg)}")
+    except Exception as _e:
+        print(f"[runtime] 跳过: {_e}")
+
     pipe = TeleopPipeline(cfg)
     log_f = None
     n = 0

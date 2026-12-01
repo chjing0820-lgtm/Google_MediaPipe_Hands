@@ -125,5 +125,10 @@
     "type": "camera",
     "synthetic_speed": 1.0,
     "synthetic_invalid": []
+  },
+  "runtime": {
+    "high_perf": true,
+    "bind_pcores": true,
+    "worker_priority": "above_normal"
   }
 }

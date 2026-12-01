@@ -723,3 +723,65 @@ v1.3 发布时本地有约 30 个文件未提交，`hand_teleop/camera.py`（激
 
 `tests/test_core.py` 共 112 项全绿，含 `test_pose_bg_robust`（污染工况 2D 交叉 on/off 对照，断言 off 必错、on 必对）与竖大拇指用例。
 
+## 19. v1.5：Windows 低延迟运行时（治"卡"）
+
+### 19.1 卡在哪：不是算力
+
+实测这台机器（i7-13700KF，8 P-core + 8 E-core，24 线程；RTX 4060 Ti；16 GB）上，Python 侧一帧只花 8 ms（MediaPipe 检测），`pipeline.step` 中位 33.4 ms 正好卡在 30 fps 的采样节奏上，GPU 全程空闲。**所以"卡"不是算不过来，而是调度和长尾**：
+
+- Win11 会把长时间无窗口交互的 Python 进程打成"效率模式"（EcoQoS / Power Throttling），降优先级、限频、往 E-core 上赶。切到浏览器、最小化再回来之后最容易触发。
+- 13 代是大小核，采集线程被调度到 E-core 时，相机等帧的抖动会直接放大到画面上。
+- 彩色 MJPG 需要在打开设备阶段拿到 Windows 的视频资源，被别的程序占着就会 `0xc00d3704`。
+
+### 19.2 三件套（`hand_teleop/winperf.py`）
+
+1. **退出 EcoQoS**：`SetProcessInformation(ProcessPowerThrottling)` 把 `EXECUTION_SPEED` 的控制位关掉，进程保持全速。
+2. **P-core 绑定**：读 `GetLogicalProcessorInformationEx(RelationProcessorCore)`，按"每物理核 2 逻辑 = 超线程 = P-core"识别（13 代上这个判据比 EfficiencyClass 可靠——实测 P-core 的类号反而更大，按类号会绑反），把采集/推理线程的亲和掩码收到 P-core。
+3. **线程优先级**：采集与推理线程 `ABOVE_NORMAL`，Tk 主线程保持 `NORMAL`，抢 CPU 时先保帧。
+
+三个开关都在 `config.json → runtime`：
+
+```json
+"runtime": { "high_perf": true, "bind_pcores": true, "worker_priority": "above_normal" }
+```
+
+`high_perf: false` 时完全不碰系统设置，用于 A/B 对照。GUI 「设备 / 内参」面板会显示 `runtime: topo 16P(HT) + 8E, P-core, prio+`，一眼能确认是否生效。
+
+### 19.3 A/B 实测（`tools/latency_probe.py`，各 15 s）
+
+| 指标 | runtime 关 | runtime 开 |
+|---|---|---|
+| `step` p50 | 33.4 ms | 33.4 ms |
+| `step` p99 | 39.5 ms | **35.3 ms** |
+| `step` max | 51.0 ms | **39.2 ms** |
+| `lat` p99 | 9.0 ms | **3.7 ms** |
+| **帧间隔 p99** | **73.5 ms** | **35.5 ms** |
+| 帧间隔 max | 137.5 ms | **40.0 ms** |
+
+p50 完全不变（本来就满速），**变的是长尾**：帧间隔 p99 从 73.5 ms 掉到 35.5 ms（相当于从"每 2 秒卡一下、一卡就是 2 帧"变成"均匀 30 fps"），max 从 137.5 ms 掉到 40 ms。体感上的"顿"就是这些长尾造成的。
+
+### 19.4 相机格式的实测结论（原计划的"软解绕开硬解"部分）
+
+原设想是换一种彩色格式、绕开 Windows 硬件解码。实测后结论如下，都不是配置问题：
+
+- **YUYV 走不通**：640×480@30 YUYV 单流就要 18.4 MB/s，叠加 640×400@30 Y16 深度再要 15 MB/s，超 USB2.0 实际带宽。`start` 能成功、D2C 档位也有 30 个，但 `wait_for_frames` 连续 20 次全空（0 帧）。这是带宽，不是驱动。
+- **MJPG 本来就是软解**：`_frame_to_bgr` 对 MJPG 调 `cv2.imdecode`，实测 640×480 一帧 1.8 ms（`cv2.setNumThreads(1)` 时 p99 2.44 ms），走 libjpeg-turbo，**不碰 Media Foundation**。所以"被显卡硬解抢占"这个假设不成立。
+- **`0xc00d3704` 发生在打开设备阶段**，是 Windows 视频资源被别的程序占住，不是解码器抢占。
+
+于是把这一条落成两件更实用的事：
+
+- `Gemini2Camera.start()` 改成 3 次退避重试（0.5 / 1 / 2 s），并对 `0xc00d3704` / `MFT` / `硬件资源` 翻译成中文提示：关掉浏览器视频、剪映、播放器，或换 USB 口。
+- GUI 的采集循环把"单帧异常"和"启动失败"分开：单帧异常记到 `last_step_error` 并在状态栏显示 `STEP-ERR:`，然后 `continue`。以前任何一次 `step` 抛异常都会让 worker 线程整体退出，界面永久停在最后一帧——**外观上和"卡死"一模一样**，这本身就是一类假卡顿。
+
+### 19.5 怎么复现与验证
+
+```powershell
+.venv\Scripts\python.exe tools\latency_probe.py --seconds 20 --runtime off   # 对照组
+.venv\Scripts\python.exe tools\latency_probe.py --seconds 20 --runtime on    # 实验组
+```
+
+对照组必须独立进程跑：EcoQoS 一旦退出，同一进程内无法再进入，同进程 A/B 没有意义。
+
+判断卡顿只看两列：**帧间隔 p99** 和 `step` p99。`lat` 是"这一帧相对最近 60 帧里最快到达的那帧多等的时间"（相机时间戳是设备时钟，墙钟偏移取滑动最小值估计），反映调度抖动，不是绝对端到端延迟。
+
+

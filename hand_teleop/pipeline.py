@@ -66,6 +66,7 @@ class TeleopPipeline:
         self._t_prev = time.time()
         self._fps = 0.0
         self._fps_skip = 6          # 前几帧含启动/预热，不计入 fps 平滑
+        self._ts_hist: list = []    # 最近 60 帧的 (取帧时刻 - 设备时间戳)，取 min 作偏移
 
     # ------------------------------------------------------------------
     def start(self) -> dict:
@@ -90,6 +91,20 @@ class TeleopPipeline:
             frame, landmarks = out          # 合成数据源自带关键点
         else:
             frame, landmarks = out, None
+
+        # 帧内容对应的"墙钟"：相机时间戳是设备时钟，与墙钟有一个未知常量偏移。
+        # 用最近 60 帧里 (取帧时刻 - 设备时间戳) 的最小值当偏移，等价于"最快到达的那一帧
+        # 的偏移"。于是 read_ts 表示这帧内容理论上最早可用时刻，now - read_ts 就是
+        # 它比"最快情况"多等的时间 —— 即调度/传输抖动，与绝对延迟无关但能抓长尾。
+        try:
+            pt = float(frame.timestamp_s)
+            d = t_read - pt
+            self._ts_hist.append(d)
+            if len(self._ts_hist) > 60:
+                self._ts_hist.pop(0)
+            frame_wall = pt + min(self._ts_hist)
+        except Exception:
+            frame_wall = t_read
 
         lm_age = 0.0
         lm_seq = -1
@@ -201,4 +216,4 @@ class TeleopPipeline:
             self._fps = inst if self._fps <= 0 else 0.9 * self._fps + 0.1 * inst
         return StepResult(frame=frame, landmarks=landmarks, gesture=result.payload["gesture"],
                           gesture_conf=conf, result=result, annotated=annotated,
-                          fps=self._fps, read_ts=t_read)
+                          fps=self._fps, read_ts=frame_wall)

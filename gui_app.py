@@ -33,6 +33,7 @@ sys.path.insert(0, ROOT)
 sys.setswitchinterval(0.0005)
 
 from hand_teleop import TeleopPipeline, load_config, validate_payload, VALID_GESTURES  # noqa: E402
+from hand_teleop import winperf  # noqa: E402
 from hand_teleop.overlay import draw_depth_preview  # noqa: E402
 
 SNAP_DIR = os.path.join(ROOT, "snapshots")
@@ -61,6 +62,8 @@ class Worker(threading.Thread):
         self._stop_evt = threading.Event()
         self._snap_q: "queue.Queue[str]" = queue.Queue()
         self.pipeline = None
+        self.perf: dict = {}
+        self.last_step_error = ""     # 单帧可恢复错误（不停止采集），与 self.error（致命）区分
 
     def stop(self):
         self._stop_evt.set()
@@ -71,6 +74,11 @@ class Worker(threading.Thread):
     def run(self):
         cfg = json.loads(json.dumps(self.cfg))
         cfg["source"]["type"] = self.source
+        # 采集/推理线程：绑 P-core + 提优先级（大小核平台避免被调度到 E-core）
+        try:
+            self.perf = winperf.bind_thread_pcores(cfg)
+        except Exception as e:
+            self.perf = {"error": str(e)}
         z_min = float(cfg["depth"]["z_min"])
         z_max = float(cfg["depth"]["z_max"])
         try:
@@ -87,7 +95,14 @@ class Worker(threading.Thread):
                     base = None
                 show_depth = self.depth_view
                 # 仅在需要彩色叠加或保存快照时绘制 overlay，避免无用开销
-                step = self.pipeline.step(draw=(not show_depth) or bool(base))
+                try:
+                    step = self.pipeline.step(draw=(not show_depth) or bool(base))
+                except Exception as e:
+                    # 单帧异常（深度/彩色不一致、设备被抢占）不该让整个 worker 退出：
+                    # 一旦退出，界面就永久停在最后一帧，看起来和"卡死"一模一样。
+                    self.last_step_error = f"{e}"
+                    time.sleep(0.2)
+                    continue
                 if step is not None:
                     # 将颜色转换与缩放放到后台线程（OpenCV C++ 释放 GIL），减轻 Tk 主线程负担
                     src_img = (draw_depth_preview(step.frame.depth_m, z_min, z_max)
@@ -96,6 +111,7 @@ class Worker(threading.Thread):
                     if tw >= 2 and th >= 2 and (src_img.shape[1] != tw or src_img.shape[0] != th):
                         src_img = cv2.resize(src_img, (tw, th), interpolation=cv2.INTER_LINEAR)
                     rgb = cv2.cvtColor(src_img, cv2.COLOR_BGR2RGB)
+                    self.last_step_error = ""
                     with self.lock:
                         self.latest = step
                         self.latest_rgb = rgb
@@ -297,6 +313,15 @@ class App:
                        + (f" [{v['error']}]" if v.get("error") else "")
             return f"{k}: {v}"
         parts = [fmt(k, v) for k, v in w.info.items()]
+        pf = getattr(w, "perf", None) or {}
+        if pf:
+            parts.append("runtime: " + ", ".join(
+                x for x in (
+                    f"topo {pf.get('topology')}" if pf.get("topology") else "",
+                    "P-core" if pf.get("affinity") else "",
+                    "prio+" if pf.get("boost") else "",
+                ) if x))
+        # intr 必须放最后：_update_step 每次刷新内参时按 "\nintr:" 截断重拼
         if w.pipeline is not None and w.pipeline.source.intrinsics is not None:
             parts.append(f"intr: {w.pipeline.source.intrinsics}")
         self._info_text.set("\n".join(parts))
@@ -325,7 +350,9 @@ class App:
             f"{payload['status']} | pose={pose_cls}"
             f"({float(hp.get('confidence', 0.0)):.2f}) | gesture={payload['gesture']}"
             f"({step.gesture_conf:.2f}){extra} | valid={payload['valid_landmark_count']}/21"
-            f" | fps={step.fps:.1f} | lat={lat_ms:.0f}ms" + (f" | SCHEMA:{errs}" if errs else ""))
+            f" | fps={step.fps:.1f} | lat={lat_ms:.0f}ms" + (f" | SCHEMA:{errs}" if errs else "")
+            + (f" | STEP-ERR:{self.worker.last_step_error[:60]}" if self.worker and
+               getattr(self.worker, "last_step_error", "") else ""))
 
         if self._ui_tick % 2 == 1:          # 关节角表 ~15 Hz 且仅值变化时刷新，避免 Tk 重绘抖动
             fa = payload["finger_angles"]
@@ -416,6 +443,13 @@ def main():
     if args.gesture:
         cfg["gesture"]["mode"] = "manual"
         cfg["gesture"]["manual_class"] = args.gesture
+
+    # 进程级：退出 Win11 效率模式（EcoQoS）+ 提优先级；high_perf=false 可整体关闭
+    try:
+        perf = winperf.apply(cfg)
+        print(f"[runtime] {perf}")
+    except Exception as _e:
+        print(f"[runtime] 跳过: {_e}")
 
     root = tk.Tk()
     app = App(root, cfg)

@@ -45,6 +45,19 @@ def enumerate_devices() -> list:
         return []
 
 
+def _friendly_error(exc: Optional[Exception]) -> str:
+    """把 SDK 的原始错误翻译成能照着做的提示。"""
+    msg = f"{exc}" if exc is not None else "相机启动失败"
+    low = msg.lower()
+    if "0xc00d3704" in low or "mft" in low or "硬件资源" in msg:
+        return ("相机被其他程序占用：彩色流 MJPG 走 Windows Media Foundation 硬件解码，"
+                "浏览器视频 / 剪映 / 播放器等已占住解码器。请先关掉这类程序再点开始，"
+                "或把相机换到另一个 USB 口。原始错误：" + msg)
+    if "d2c" in low:
+        return "硬件 D2C 不可用（本项目不做软件对齐）" + msg
+    return msg
+
+
 def _frame_to_bgr(frame) -> Optional[np.ndarray]:
     from pyorbbecsdk import OBFormat
     if frame is None:
@@ -223,6 +236,25 @@ class Gemini2Camera:
         return out
 
     def start(self) -> dict:
+        """
+        打开设备 + 开流。带 3 次退避重试，专门对付 Windows 上
+        `0xc00d3704 由于缺少硬件资源，硬件 MFT 启动流式传输失败`：
+        别的程序（浏览器视频、剪映、播放器）占着视频解码/采集资源时，
+        首次打开会直接失败，但通常几秒内会释放。重试比让界面黑屏有用。
+        """
+        last = None
+        for attempt in range(3):
+            try:
+                return self._start_once()
+            except Exception as exc:
+                last = exc
+                self._pipeline = None
+                self._device = None
+                if attempt < 2:
+                    time.sleep(0.5 * (2 ** attempt))
+        raise RuntimeError(_friendly_error(last))
+
+    def _start_once(self) -> dict:
         from pyorbbecsdk import (Config, OBAlignMode, OBFormat,
                                  OBFrameAggregateOutputMode, OBSensorType, Pipeline)
 
