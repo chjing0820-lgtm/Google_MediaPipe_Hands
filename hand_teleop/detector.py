@@ -1,0 +1,181 @@
+# -*- coding: utf-8 -*-
+"""
+MediaPipe Hands 关键点检测
+==========================
+
+使用 MediaPipe Tasks 的 HandLandmarker（新 API，0.10.30+ / 1.x 通用），
+模型文件放在 models/hand_landmarker.task（已随项目提供）。
+
+只取 21 个关键点的 **像素坐标**（归一化坐标 × 图像宽高）。
+MediaPipe 给出的 landmark.z / hand_world_landmarks 一律丢弃——那是相对坐标，
+精度不足以做 3D 重建。规范要求唯一 Z 来源是 Gemini 2 硬件对齐深度图。
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Optional
+
+import cv2
+import numpy as np
+
+from .types import LandmarkResult
+
+DEFAULT_MODEL = os.path.join("models", "hand_landmarker.task")
+
+
+class MediaPipeHandDetector:
+    def __init__(self, cfg: dict, base_dir: Optional[str] = None):
+        mp_cfg = cfg.get("mediapipe", {})
+        self.max_hands = int(mp_cfg.get("max_hands", 1))
+        self.min_det = float(mp_cfg.get("min_detection_confidence", 0.5))
+        self.min_presence = float(mp_cfg.get("min_presence_confidence", 0.5))
+        self.min_track = float(mp_cfg.get("min_tracking_confidence", 0.5))
+        self.in_w = int(mp_cfg.get("input_width", 320) or 0)
+        self.in_h = int(mp_cfg.get("input_height", 240) or 0)
+
+        model = str(mp_cfg.get("model_path") or DEFAULT_MODEL)
+        if not os.path.isabs(model) and base_dir:
+            model = os.path.join(base_dir, model)
+        if not os.path.exists(model):
+            raise FileNotFoundError(
+                f"找不到 MediaPipe 模型：{model}\n"
+                "请从 https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+                "hand_landmarker/float16/1/hand_landmarker.task 下载到 models/ 目录")
+
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_tasks
+        from mediapipe.tasks.python import vision
+
+        self._mp = mp
+        opts = vision.HandLandmarkerOptions(
+            base_options=mp_tasks.BaseOptions(model_asset_path=model),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=self.max_hands,
+            min_hand_detection_confidence=self.min_det,
+            min_hand_presence_confidence=self.min_presence,
+            min_tracking_confidence=self.min_track,
+        )
+        self._landmarker = vision.HandLandmarker.create_from_options(opts)
+        self._last_ts_ms = 0
+
+    def detect(self, color_bgr: np.ndarray, timestamp_s: Optional[float] = None) -> Optional[LandmarkResult]:
+        if color_bgr is None:
+            return None
+        h, w = color_bgr.shape[:2]
+
+        # 降采样检测：MediaPipe 的手部 landmark 模型以裁剪区域为输入，
+        # 320×240 足够稳定，耗时约减半；归一化坐标对两张图比例一致，可直接放大回原图。
+        if self.in_w > 0 and self.in_h > 0 and (w != self.in_w or h != self.in_h):
+            small = cv2.resize(color_bgr, (self.in_w, self.in_h), interpolation=cv2.INTER_AREA)
+        else:
+            small = color_bgr
+
+        rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+        mp_img = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb)
+
+        # 时间戳必须单调递增（毫秒）
+        ts_ms = int((timestamp_s * 1000.0) if timestamp_s else time.time() * 1000.0)
+        ts_ms = max(ts_ms, self._last_ts_ms + 1)
+        self._last_ts_ms = ts_ms
+
+        res = self._landmarker.detect_for_video(mp_img, ts_ms)
+        if not res.hand_landmarks:
+            return None
+
+        lm = res.hand_landmarks[0]
+        # 归一化坐标对降采样图与全尺寸图是同一比例，直接乘原图宽高
+        pts = np.array([[p.x * w, p.y * h] for p in lm], dtype=np.float32)
+        label, score = "Unknown", 0.0
+        if res.handedness:
+            cats = res.handedness[0]
+            if cats:
+                label, score = str(cats[0].category_name), float(cats[0].score)
+        return LandmarkResult(points_px=pts, handedness=label, score=score)
+
+    def close(self):
+        try:
+            self._landmarker.close()
+        except Exception:
+            pass
+
+
+class AsyncHandDetector:
+    """
+    异步关键点检测：推理跑在独立线程，主循环只提交最新帧、取最新结果。
+
+    MediaPipe 手部 landmark 模型在 CPU 上单帧约 50–70 ms，同步调用会把整条
+    流水线（含相机取帧、Tkinter 刷新）一起拖到 ~15 fps。改成"丢帧推理"后，
+    相机与界面保持 30 fps，控制部分使用最近一次结果（延迟约一帧推理时间）。
+    """
+
+    def __init__(self, cfg: dict, base_dir: str):
+        import threading
+        self._sync = MediaPipeHandDetector(cfg, base_dir=base_dir)
+        mp_cfg = cfg.get("mediapipe", {})
+        self.max_stale_ms = float(mp_cfg.get("max_landmark_age_ms", 150.0))
+        self._threading = threading
+        self._lock = threading.Lock()
+        self._new_frame = threading.Condition(self._lock)
+        self._pending: Optional[tuple] = None
+        self._latest: Optional[LandmarkResult] = None
+        self._latest_ts = 0.0
+        self._frame_no = 0
+        self._result_no = 0
+        self._err: Optional[str] = None
+        self._run = True
+        self._thread = threading.Thread(target=self._loop, name="mp-hand", daemon=True)
+        self._thread.start()
+
+    # ------------------------------------------------------------------
+    def _loop(self):
+        while self._run:
+            with self._lock:
+                if self._pending is None:
+                    self._new_frame.wait(timeout=0.05)
+                    continue
+                bgr, ts, seq = self._pending
+                self._pending = None
+            try:
+                res = self._sync.detect(bgr, ts)
+                with self._lock:
+                    self._latest = res
+                    self._latest_ts = time.time()
+                    self._result_no = seq
+                    self._err = None
+            except Exception as exc:      # 线程内异常不传播，记录后在主循环降级
+                with self._lock:
+                    self._err = str(exc)
+                    self._latest = None
+
+    # ------------------------------------------------------------------
+    def submit(self, color_bgr: np.ndarray, timestamp_s: Optional[float] = None) -> None:
+        """提交一帧（旧帧直接丢弃，只保留最新）。"""
+        with self._lock:
+            self._frame_no += 1
+            self._pending = (color_bgr, timestamp_s, self._frame_no)
+            self._new_frame.notify()
+
+    def latest(self) -> tuple:
+        """返回 (landmarks|None, age_ms, seq)。age 超阈值视为无手。"""
+        with self._lock:
+            age = (time.time() - self._latest_ts) * 1000.0 if self._latest_ts else 1e9
+            if self._latest is None or age > self.max_stale_ms:
+                return None, age, self._result_no
+            return self._latest, age, self._result_no
+
+    @property
+    def error(self) -> Optional[str]:
+        with self._lock:
+            return self._err
+
+    def close(self):
+        self._run = False
+        with self._lock:
+            self._new_frame.notify_all()
+        try:
+            self._thread.join(timeout=1.5)
+        except Exception:
+            pass
+        self._sync.close()

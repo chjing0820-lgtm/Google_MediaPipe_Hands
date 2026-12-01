@@ -1,0 +1,366 @@
+# -*- coding: utf-8 -*-
+"""
+核心算法自检（不依赖相机 / MediaPipe / GUI）
+===========================================
+
+直接运行：  python tests\test_core.py
+覆盖：深度邻域中值规则、反投影、关节角、手势门控、腕部位姿、JSON 规范、
+      合成数据端到端精度（3D 误差 / 角度误差）。
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+from hand_teleop import (HandTeleopSolver, Intrinsics, SyntheticHandSource,  # noqa: E402
+                         all_finger_angles, backproject, joint_angle, load_config,
+                         sample_depth_median, validate_payload, wrist_rotation)
+from hand_teleop.config import DEFAULT_CONFIG  # noqa: E402
+
+FAILS = []
+
+
+def check(name, cond, detail=""):
+    if cond:
+        print(f"  [PASS] {name}")
+    else:
+        print(f"  [FAIL] {name}  {detail}")
+        FAILS.append(name)
+
+
+def approx(a, b, tol):
+    return abs(float(a) - float(b)) <= tol
+
+
+def test_depth_rules():
+    print("== 步骤1 深度查询规则 ==")
+    depth = np.full((480, 640), 0.60, dtype=np.float32)
+
+    z, cnt = sample_depth_median(depth, 320, 240)
+    check("平坦 0.6 m → 中值 0.6、25 像素", approx(z, 0.60, 1e-6) and cnt == 25, f"{z},{cnt}")
+
+    d2 = depth.copy()
+    d2[238:241, 318:321] = 0.0        # 9 个洞，剩 16 个有效
+    z2, cnt2 = sample_depth_median(d2, 320, 240)
+    check("9 个零值仍有效（16≥8）", approx(z2, 0.60, 1e-6) and cnt2 == 16, f"{z2},{cnt2}")
+
+    d3 = depth.copy()
+    d3[238:243, 318:323] = 0.0        # 5×5 全洞
+    z3, cnt3 = sample_depth_median(d3, 320, 240)
+    check("邻域全 0 → invalid", z3 is None and cnt3 == 0, f"{z3},{cnt3}")
+
+    d4 = depth.copy()
+    d4[238:241, 318:321] = 2.0        # 越界 1.5 m
+    z4, cnt4 = sample_depth_median(d4, 320, 240)
+    check("1.6→2.0 m 越界值被剔除", approx(z4, 0.60, 1e-6) and cnt4 == 16, f"{z4},{cnt4}")
+
+    z5, cnt5 = sample_depth_median(depth, -5, 700)
+    check("越界像素 → invalid", z5 is None and cnt5 == 0)
+
+    d6 = depth.copy()
+    d6[238:241, 318:321] = 0.15       # 太近
+    z6, _ = sample_depth_median(d6, 320, 240)
+    check("0.15 m 被剔除（下限 0.2）", approx(z6, 0.60, 1e-6), f"{z6}")
+
+
+def test_backprojection():
+    print("== 步骤2 反投影 ==")
+    intr = Intrinsics(fx=600, fy=600, cx=320, cy=240, width=640, height=480)
+    p = backproject(intr.cx, intr.cy, 0.5, intr.fx, intr.fy, intr.cx, intr.cy)
+    check("主点 → (0,0,Z)", np.allclose(p, [0, 0, 0.5]), str(p))
+    p2 = backproject(intr.cx + 10, intr.cy - 20, 0.5, intr.fx, intr.fy, intr.cx, intr.cy)
+    check("(+10,-20)px @0.5m", np.allclose(p2, [10 * 0.5 / 600, -20 * 0.5 / 600, 0.5]), str(p2))
+
+
+def test_joint_angle():
+    print("== 步骤3 关节角定义 ==")
+    a, b, c = np.array([0, 0, 0.]), np.array([0, 0.05, 0.]), np.array([0, 0.10, 0.])
+    check("伸直链 → 0°", approx(joint_angle(a, b, c), 0, 1e-6))
+    c2 = np.array([0, 0.05, 0.05])
+    check("直角 → 90°", approx(joint_angle(a, b, c2), 90, 1e-6), str(joint_angle(a, b, c2)))
+    c3 = np.array([0, 0.03, 0.02])
+    check("钝角链角度在 (0,180)", 0 <= joint_angle(a, b, c3) <= 180)
+
+
+def test_rotation():
+    print("== 步骤5 腕部旋转矩阵 ==")
+    p0 = np.array([0., 0., 0.6])
+    p5 = p0 + np.array([-0.03, 0.08, 0.])
+    p9 = p0 + np.array([0.0, 0.09, 0.])
+    p17 = p0 + np.array([0.04, 0.06, 0.])
+    R = wrist_rotation(p0, p5, p9, p17)
+    check("R 非空", R is not None)
+    R3 = R[:3, :3]
+    check("R 正交", np.allclose(R3.T @ R3, np.eye(3), atol=1e-9), str(R3.T @ R3))
+    check("det(R)=+1", approx(np.linalg.det(R3), 1.0, 1e-9), str(np.linalg.det(R3)))
+    check("平移=腕部坐标", np.allclose(R[:3, 3], p0))
+    check("y 轴与 0-9 同向", np.allclose(R3[:, 1], (p9 - p0) / np.linalg.norm(p9 - p0), atol=1e-9))
+
+    # 掌面退化：0-5 与 0-17 共线
+    p17_bad = p0 + np.array([-0.06, 0.16, 0.])
+    check("退化掌面 → None",
+          wrist_rotation(p0, p5, p9, p17_bad, degenerate_sin=0.05) is None)
+
+
+def test_end_to_end(cfg):
+    print("== 端到端：合成深度 → 3D → 角度 → 位姿 ==")
+    src = SyntheticHandSource(cfg)
+    solver = HandTeleopSolver(cfg)
+    frame, lms = src.render(0.0)
+    gt = src.last_gt
+
+    res = solver.solve(frame.depth_m, lms.points_px, frame.intrinsics, "5_finger")
+    payload = res.payload
+    errs = validate_payload(payload)
+    check("JSON 通过规范校验", not errs, str(errs))
+    check("status=ok", payload["status"] == "ok", payload["status"])
+    check("valid_landmark_count=21", payload["valid_landmark_count"] == 21,
+          payload["valid_landmark_count"])
+
+    # 3D 误差（1 mm 深度噪声 + 像素取整）
+    est = np.array([p["xyz"] for p in res.diag["points"]], dtype=float)
+    err3d = np.linalg.norm(est - gt, axis=1)
+    check("关键点 3D 误差 < 3 mm", float(err3d.max()) < 0.003, f"max={err3d.max()*1000:.2f}mm")
+
+    # 角度与"真值点算出的角度"一致。
+    # 合成深度在 25 个邻域像素上叠了 σ=1 mm 噪声，0.6 m 处约 1 px≈1 mm，
+    # 25 mm 指节上 1 mm 的深度偏差会带来 ≈2° 的角度抖动，故容差取 1.5°；
+    # 这一步验证的是"深度→3D→角度"的几何链路，而不是深度噪声水平。
+    gt_angles = all_finger_angles(gt)
+    for name in ("thumb", "index", "middle", "ring", "pinky"):
+        got = payload["finger_angles"][name]
+        want = gt_angles[name]
+        check(f"{name} 三关节误差 < 1.5°",
+              all(approx(got[j], want[j], 1.5) for j in ("mcp", "pip", "dip")),
+              f"{got} vs {want}")
+
+    # 腕部位置（允许 3 mm 邻域噪声）
+    wp = payload["wrist_pose"]
+    check("腕部位置误差 < 3 mm", all(approx(wp["position"][k], gt[0][i], 0.003)
+                                for k, i in zip(("x", "y", "z"), (0, 1, 2))),
+          f"{wp['position']} vs {gt[0]}")
+
+    # 手势门控
+    res2 = solver.solve(frame.depth_m, lms.points_px, frame.intrinsics, "2_finger")
+    fa = res2.payload["finger_angles"]
+    check("2_finger 只输出拇指+食指",
+          fa["thumb"] is not None and fa["index"] is not None
+          and fa["middle"] is None and fa["ring"] is None and fa["pinky"] is None)
+    res3 = solver.solve(frame.depth_m, lms.points_px, frame.intrinsics, "3_finger")
+    fa3 = res3.payload["finger_angles"]
+    check("3_finger 输出到中指", fa3["middle"] is not None and fa3["ring"] is None)
+
+    # unknown
+    resu = solver.solve(frame.depth_m, lms.points_px, frame.intrinsics, "unknown")
+    check("unknown → gesture_unknown 且角度全 null",
+          resu.payload["status"] == "gesture_unknown"
+          and all(resu.payload["finger_angles"][n] is None
+                  for n in ("thumb", "index", "middle", "ring", "pinky")))
+    check("unknown JSON 仍合规", not validate_payload(resu.payload))
+
+    # invalid 关键点（小指 TIP）：严格模式下按规范判 invalid
+    cfg2 = load_config(None)
+    cfg2["source"]["synthetic_invalid"] = [20]
+    cfg2["depth"]["edge_repair"] = False      # 关闭边缘修复，验证规范路径
+    src2 = SyntheticHandSource(cfg2)
+    frame2, lms2 = src2.render(0.0)
+    solver_strict = HandTeleopSolver(cfg2)
+    res_bad = solver_strict.solve(frame2.depth_m, lms2.points_px, frame2.intrinsics, "5_finger")
+    check("小指 TIP invalid → 小指 null",
+          res_bad.payload["finger_angles"]["pinky"] is None)
+    check("valid_landmark_count=20", res_bad.payload["valid_landmark_count"] == 20)
+    check("其余指不受影响", res_bad.payload["finger_angles"]["index"] is not None)
+
+    # 全部深度为 0 → insufficient_depth
+    zeros = np.zeros_like(frame.depth_m)
+    res_z = solver.solve(zeros, lms.points_px, frame.intrinsics, "5_finger")
+    check("全零深度 → insufficient_depth", res_z.payload["status"] == "insufficient_depth")
+    check("全零深度 JSON 合规", not validate_payload(res_z.payload))
+    check("全零深度 valid=0", res_z.payload["valid_landmark_count"] == 0)
+
+    # 超出工作距离（1.7 m）→ invalid
+    far = np.full_like(frame.depth_m, 1.7)
+    res_far = solver.solve(far, lms.points_px, frame.intrinsics, "5_finger")
+    check("1.7 m 超出范围 → insufficient_depth", res_far.payload["status"] == "insufficient_depth")
+
+
+def test_edge_repair(cfg):
+    print("== 边缘深度修复（腕点落在轮廓边缘） ==")
+    src = SyntheticHandSource(cfg)
+    frame, lms = src.render(0.0)
+    solver = HandTeleopSolver(cfg)
+    u, v = int(round(lms.points_px[0][0])), int(round(lms.points_px[0][1]))
+
+    # 1) 腕部 5×5 全部为 0 → 原本会判 invalid，整条腕部链路作废
+    d = frame.depth_m.copy()
+    d[v - 2:v + 3, u - 2:u + 3] = 0.0
+    res = solver.solve(d, lms.points_px, frame.intrinsics, "5_finger")
+    p = res.payload
+    check("腕点 5×5 全 0 被修复", p["wrist_pose"]["position"]["z"] is not None, str(p["wrist_pose"]))
+    check("修复后 valid=21", p["valid_landmark_count"] == 21, p["valid_landmark_count"])
+    check("修复后 status=ok", p["status"] == "ok", p["status"])
+    check("diag 标记 src≠exact", res.diag["points"][0]["src"] != "exact",
+          res.diag["points"][0]["src"])
+    check("修复点深度≈0.6 m", approx(res.diag["points"][0]["z"], 0.6, 0.02),
+          str(res.diag["points"][0]["z"]))
+
+    # 2) 腕部被背景深度污染（1.2 m 仍在信任区间内）→ 应被判为 suspect 并重采
+    d2 = frame.depth_m.copy()
+    d2[v - 2:v + 3, u - 2:u + 3] = 1.2
+    res2 = solver.solve(d2, lms.points_px, frame.intrinsics, "5_finger")
+    check("背景深度污染被纠正", approx(res2.diag["points"][0]["z"], 0.6, 0.06),
+          str(res2.diag["points"][0]["z"]))
+    check("纠正后腕部位置可用", res2.payload["wrist_pose"]["position"]["z"] is not None)
+
+    # 3) 关闭修复 → 回到严格版本，腕点判 invalid
+    cfg_strict = load_config(None)
+    cfg_strict["depth"]["edge_repair"] = False
+    strict = HandTeleopSolver(cfg_strict)
+    res3 = strict.solve(d, lms.points_px, frame.intrinsics, "5_finger")
+    check("关闭修复后腕点 invalid（严格模式）",
+          res3.payload["wrist_pose"]["position"]["z"] is None
+          and res3.payload["status"] == "insufficient_depth")
+
+
+def test_gesture_3d(cfg):
+    print("== 3D 手势判定（不依赖 2D 投影角） ==")
+    src = SyntheticHandSource(cfg)
+    solver = HandTeleopSolver(cfg)
+
+    frame, lms = src.render(0.0)          # curl≈0.5 半握
+    open_frame, open_lms = src.render(0.0)
+    # 用极小的 curl 重新渲染：直接构造伸直手
+    from hand_teleop.synthetic import build_hand
+    straight = build_hand(0.03) + np.array([0.0, 0.0, 0.60])
+    # 手坐标系 → 相机坐标系：这里只需 z>0 且形状一致，直接平移后投影
+    intr = Intrinsics(fx=600, fy=600, cx=320, cy=240)
+    px = np.stack([intr.fx * straight[:, 0] / straight[:, 2] + intr.cx,
+                   intr.fy * straight[:, 1] / straight[:, 2] + intr.cy], axis=1)
+    depth = np.full_like(frame.depth_m, 0.60, dtype=np.float32)
+    for k in range(21):
+        ui, vi = int(round(px[k, 0])), int(round(px[k, 1]))
+        depth[vi - 2:vi + 3, ui - 2:ui + 3] = straight[k, 2]
+
+    res_open = solver.solve(depth, px, intr, None)
+    check("伸直五指 → 5_finger", res_open.payload["gesture"] == "5_finger",
+          f"{res_open.payload['gesture']} {res_open.diag['gesture_raw']}")
+    check("3D 判定后 status=ok", res_open.payload["status"] == "ok", res_open.payload["status"])
+
+    fist = build_hand(0.95) + np.array([0.0, 0.0, 0.60])
+    px2 = np.stack([intr.fx * fist[:, 0] / fist[:, 2] + intr.cx,
+                    intr.fy * fist[:, 1] / fist[:, 2] + intr.cy], axis=1)
+    depth2 = np.full_like(frame.depth_m, 0.60, dtype=np.float32)
+    for k in range(21):
+        ui, vi = int(round(px2[k, 0])), int(round(px2[k, 1]))
+        depth2[vi - 2:vi + 3, ui - 2:ui + 3] = fist[k, 2]
+    solver_fist = HandTeleopSolver(cfg)          # 独立实例，避开上一实例的投票历史
+    res_fist = solver_fist.solve(depth2, px2, intr, None)
+    check("握拳 → unknown", res_fist.payload["gesture"] == "unknown",
+          res_fist.payload["gesture"])
+
+    # 单指伸出（任一根）→ 1_finger（规范外扩展，gesture.allow_single_finger 控制）
+    for single_name in ("index", "middle", "ring", "pinky", "thumb"):
+        point3d = build_hand(0.95, curl_bias={single_name: 0.03}) + np.array([0.0, 0.0, 0.60])
+        px3 = np.stack([intr.fx * point3d[:, 0] / point3d[:, 2] + intr.cx,
+                        intr.fy * point3d[:, 1] / point3d[:, 2] + intr.cy], axis=1)
+        depth3 = np.full_like(frame.depth_m, 0.60, dtype=np.float32)
+        for k in range(21):
+            ui, vi = int(round(px3[k, 0])), int(round(px3[k, 1]))
+            depth3[vi - 2:vi + 3, ui - 2:ui + 3] = point3d[k, 2]
+        solver_point = HandTeleopSolver(cfg)
+        res_point = solver_point.solve(depth3, px3, intr, None)
+        fa = res_point.payload["finger_angles"]
+        check(f"只伸 {single_name} → 1_finger",
+              res_point.payload["gesture"] == "1_finger",
+              res_point.payload["gesture"])
+        check(f"1_finger({single_name}) 只输出该指",
+              fa[single_name] is not None
+              and all(fa[n] is None for n in fa if n != single_name),
+              str({k: bool(v) for k, v in fa.items()}))
+
+    # 时间投票：连续 3 帧 5_finger 后夹 1 帧 unknown 不应抖动
+    solver2 = HandTeleopSolver(cfg)
+    for _ in range(3):
+        r = solver2.solve(depth, px, intr, None)
+    r_unknown = solver2.solve(depth2, px2, intr, None)
+    check("手势多数投票抑制单帧抖动", r_unknown.payload["gesture"] == "5_finger",
+          r_unknown.payload["gesture"])
+
+
+def test_gesture_heuristic():
+    print("== 手势几何回退（无 ONNX 模型时） ==")
+    from hand_teleop.gesture import HeuristicGestureClassifier
+    from hand_teleop.types import LandmarkResult
+
+    intr = Intrinsics(fx=600, fy=600, cx=320, cy=240)
+
+    def project(pts3d):
+        return np.stack([intr.fx * pts3d[:, 0] / pts3d[:, 2] + intr.cx,
+                         intr.fy * pts3d[:, 1] / pts3d[:, 2] + intr.cy], axis=1)
+
+    def make(curl):
+        hand = build_hand_local(curl)
+        return LandmarkResult(points_px=project(hand))
+
+    clf = HeuristicGestureClassifier()
+    g_open, p_open = clf.classify_conf(None, make(0.05))
+    g_fist, _ = clf.classify_conf(None, make(0.95))
+    check("张开手 → 5_finger", g_open == "5_finger", f"{g_open} {p_open:.2f}")
+    check("握拳 → unknown", g_fist == "unknown", g_fist)
+
+
+def build_hand_local(curl):
+    """把 build_hand 的局部点搬到相机前方 0.6 m（纯平移，不改变角度）。"""
+    from hand_teleop.synthetic import build_hand
+    pts = build_hand(curl)
+    return pts + np.array([0.0, 0.0, 0.60])
+
+
+def test_null_result(cfg):
+    print("== 未检测到手 ==")
+    solver = HandTeleopSolver(cfg)
+    res = solver.null_result("unknown")
+    check("null_result 合规", not validate_payload(res.payload))
+    res2 = solver.null_result("2_finger")
+    check("手动手势无数据 → insufficient_depth",
+          res2.payload["status"] == "insufficient_depth" and res2.payload["valid_landmark_count"] == 0)
+
+
+def test_config_hard_limits():
+    print("== 配置硬约束 ==")
+    cfg = load_config(None)
+    check("depth 范围被限制在 0.2–1.5",
+          cfg["depth"]["z_min"] == 0.2 and cfg["depth"]["z_max"] == 1.5)
+    check("邻域固定 5×5", cfg["depth"]["patch_radius"] == 2)
+    check("最少 8 个有效像素", cfg["depth"]["min_valid_pixels"] >= 8)
+
+
+def main():
+    cfg = load_config(None)
+    cfg["source"]["type"] = "synthetic"
+    test_config_hard_limits()
+    test_depth_rules()
+    test_backprojection()
+    test_joint_angle()
+    test_rotation()
+    test_end_to_end(cfg)
+    test_edge_repair(cfg)
+    test_gesture_3d(cfg)
+    test_gesture_heuristic()
+    test_null_result(cfg)
+    print()
+    if FAILS:
+        print(f"失败 {len(FAILS)} 项：{FAILS}")
+        return 1
+    print("全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

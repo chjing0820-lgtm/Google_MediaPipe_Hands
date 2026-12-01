@@ -1,0 +1,335 @@
+# -*- coding: utf-8 -*-
+"""
+Tkinter 上位机
+==============
+
+* 左：相机画面（叠加 21 点 / 有效标记 / 角度）+ 可切换深度预览
+* 右：状态、手势、五指角度表、完整 JSON、快照保存
+* 数据源可切 相机 / 合成，手势可切 自动 / 手动
+
+启动：  python gui_app.py
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import tkinter as tk
+from tkinter import messagebox, ttk
+
+import cv2
+import numpy as np
+from PIL import Image, ImageTk
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, ROOT)
+
+# 关键：Tk 主线程刷图时会长时间持有 GIL，默认 5 ms 的切换间隔足以把后台取流线程
+# 压到 ~15 fps（实测 16.3 → 29.9）。把切换间隔降到 0.5 ms，两条线程即可并发跑满。
+sys.setswitchinterval(0.0005)
+
+from hand_teleop import TeleopPipeline, load_config, validate_payload  # noqa: E402
+from hand_teleop.overlay import draw_depth_preview  # noqa: E402
+
+SNAP_DIR = os.path.join(ROOT, "snapshots")
+VIEW_W, VIEW_H = 720, 540
+FINGERS = ("thumb", "index", "middle", "ring", "pinky")
+GESTURES = ("1_finger", "2_finger", "3_finger", "4_finger", "5_finger", "unknown")
+
+
+class Worker(threading.Thread):
+    """独占相机与 MediaPipe，GUI 线程只读最新结果。"""
+
+    def __init__(self, cfg: dict, source: str):
+        super().__init__(daemon=True, name="TeleopWorker")
+        self.cfg = cfg
+        self.source = source
+        self.lock = threading.Lock()
+        self.latest = None
+        self.error = ""
+        self.info = {}
+        self._stop = threading.Event()
+        self._snap_q: "queue.Queue[str]" = queue.Queue()
+        self.pipeline = None
+
+    def stop(self):
+        self._stop.set()
+
+    def request_snapshot(self, base_dir: str):
+        self._snap_q.put(base_dir)
+
+    def run(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["source"]["type"] = self.source
+        try:
+            self.pipeline = TeleopPipeline(cfg)
+            self.info = self.pipeline.start()
+        except Exception as e:
+            self.error = f"{e}"
+            return
+        try:
+            while not self._stop.is_set():
+                try:
+                    base = self._snap_q.get_nowait()
+                except queue.Empty:
+                    base = None
+                step = self.pipeline.step()
+                if step is not None:
+                    with self.lock:
+                        self.latest = step
+                    if base:
+                        self._save_snapshot(step, base)
+                elif base:
+                    pass
+        except Exception as e:
+            self.error = f"{e}"
+        finally:
+            try:
+                self.pipeline.close()
+            except Exception:
+                pass
+
+    # 快照：原始彩色 / 16bit 深度 / 深度着色 / 叠加图 / JSON
+    def _save_snapshot(self, step, base_dir: str):
+        try:
+            d = os.path.join(base_dir, time.strftime("snapshot_%Y%m%d_%H%M%S"))
+            os.makedirs(d, exist_ok=True)
+            cv2.imwrite(os.path.join(d, "color.jpg"), step.frame.color_bgr)
+            cv2.imwrite(os.path.join(d, "depth_raw16.png"),
+                        (step.frame.depth_m * 1000).astype(np.uint16))
+            cv2.imwrite(os.path.join(d, "depth_color.jpg"),
+                        draw_depth_preview(step.frame.depth_m, self.cfg["depth"]["z_min"],
+                                           self.cfg["depth"]["z_max"]))
+            cv2.imwrite(os.path.join(d, "overlay.jpg"), step.annotated)
+            with open(os.path.join(d, "teleop.json"), "w", encoding="utf-8") as f:
+                json.dump(step.result.payload, f, ensure_ascii=False, indent=2)
+            if step.landmarks is not None:
+                with open(os.path.join(d, "landmarks.json"), "w", encoding="utf-8") as f:
+                    json.dump({"points_px": step.landmarks.points_px.tolist(),
+                               "handedness": step.landmarks.handedness,
+                               "detect_score": step.landmarks.score},
+                              f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+
+class App:
+    def __init__(self, root: tk.Tk, cfg: dict):
+        self.root = root
+        self.cfg = cfg
+        self.worker: Worker | None = None
+        self._img_ref = None
+        self._depth_view = tk.BooleanVar(value=False)
+        self._status_text = tk.StringVar(value="未启动")
+        self._info_text = tk.StringVar(value="")
+        self._last_seq = -1
+        self._ui_tick = 0
+        self._build_ui()
+        self.root.after(30, self._poll)
+
+    # ------------------------------------------------------------------
+    def _build_ui(self):
+        self.root.title("Gemini 2 · MediaPipe 灵巧手遥操作")
+        self.root.geometry("1180x760")
+
+        top = ttk.Frame(self.root, padding=(8, 6))
+        top.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Label(top, text="数据源").pack(side=tk.LEFT)
+        self.src_box = ttk.Combobox(top, values=["camera", "synthetic"], width=10, state="readonly")
+        self.src_box.set(self.cfg["source"]["type"])
+        self.src_box.pack(side=tk.LEFT, padx=(4, 12))
+
+        ttk.Label(top, text="手势").pack(side=tk.LEFT)
+        self.gmode_box = ttk.Combobox(top, values=["auto", "manual"], width=8, state="readonly")
+        self.gmode_box.set(self.cfg["gesture"]["mode"])
+        self.gmode_box.pack(side=tk.LEFT, padx=(4, 6))
+        self.gclass_box = ttk.Combobox(top, values=list(GESTURES), width=10, state="readonly")
+        self.gclass_box.set(self.cfg["gesture"]["manual_class"])
+        self.gclass_box.pack(side=tk.LEFT, padx=(0, 12))
+
+        self.btn_start = ttk.Button(top, text="开始", command=self.start)
+        self.btn_start.pack(side=tk.LEFT)
+        self.btn_stop = ttk.Button(top, text="停止", command=self.stop, state=tk.DISABLED)
+        self.btn_stop.pack(side=tk.LEFT, padx=6)
+        ttk.Button(top, text="保存快照", command=self.snapshot).pack(side=tk.LEFT)
+        ttk.Checkbutton(top, text="深度预览", variable=self._depth_view,
+                        command=self._refresh_view).pack(side=tk.LEFT, padx=12)
+
+        body = ttk.Frame(self.root, padding=8)
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        left = ttk.Frame(body)
+        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self.canvas = tk.Canvas(left, width=VIEW_W, height=VIEW_H, bg="#101010",
+                                highlightthickness=0)
+        self.canvas.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.status_bar = ttk.Label(left, textvariable=self._status_text, anchor="w",
+                                    padding=(2, 4))
+        self.status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+
+        right = ttk.Frame(body, width=380)
+        right.pack(side=tk.RIGHT, fill=tk.Y, padx=(8, 0))
+        right.pack_propagate(False)
+
+        info = ttk.LabelFrame(right, text="设备 / 内参", padding=6)
+        info.pack(side=tk.TOP, fill=tk.X)
+        ttk.Label(info, textvariable=self._info_text, justify=tk.LEFT,
+                  wraplength=330, font=("Consolas", 9)).pack(anchor="w")
+
+        table = ttk.LabelFrame(right, text="关节角 (deg)", padding=6)
+        table.pack(side=tk.TOP, fill=tk.X, pady=6)
+        cols = ("finger", "mcp", "pip", "dip")
+        self.tree = ttk.Treeview(table, columns=cols, show="headings", height=5)
+        for c, t, w in (("finger", "手指", 70), ("mcp", "MCP", 62),
+                        ("pip", "PIP", 62), ("dip", "DIP", 62)):
+            self.tree.heading(c, text=t)
+            self.tree.column(c, width=w, anchor="center")
+        for name in FINGERS:
+            self.tree.insert("", tk.END, iid=name, values=(name, "-", "-", "-"))
+        self.tree.pack(fill=tk.X)
+
+        jf = ttk.LabelFrame(right, text="输出 JSON", padding=4)
+        jf.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.json_text = tk.Text(jf, wrap="none", font=("Consolas", 9), height=20)
+        self.json_text.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sb = ttk.Scrollbar(jf, command=self.json_text.yview)
+        sb.pack(side=tk.RIGHT, fill=tk.Y)
+        self.json_text.configure(yscrollcommand=sb.set)
+
+    # ------------------------------------------------------------------
+    def start(self):
+        cfg = json.loads(json.dumps(self.cfg))
+        cfg["gesture"]["mode"] = self.gmode_box.get()
+        cfg["gesture"]["manual_class"] = self.gclass_box.get()
+        self.worker = Worker(cfg, self.src_box.get())
+        self.worker.start()
+        self.btn_start.configure(state=tk.DISABLED)
+        self.btn_stop.configure(state=tk.NORMAL)
+        self._status_text.set(f"启动中…（{self.src_box.get()}）")
+
+    def stop(self):
+        if self.worker is not None:
+            self.worker.stop()
+            self.worker.join(timeout=3)
+            self.worker = None
+        self.btn_start.configure(state=tk.NORMAL)
+        self.btn_stop.configure(state=tk.DISABLED)
+        self._status_text.set("已停止")
+
+    def snapshot(self):
+        if self.worker is None or not self.worker.is_alive():
+            messagebox.showinfo("提示", "请先开始采集")
+            return
+        os.makedirs(SNAP_DIR, exist_ok=True)
+        self.worker.request_snapshot(SNAP_DIR)
+        self._status_text.set(f"快照将保存到 {SNAP_DIR}")
+
+    # ------------------------------------------------------------------
+    def _poll(self):
+        w = self.worker
+        if w is not None:
+            if w.error:
+                self._status_text.set(f"错误：{w.error}")
+                self.stop()
+            else:
+                if w.info and not self._info_text.get():
+                    self._update_info(w)
+                with w.lock:
+                    step = w.latest
+                if step is not None:
+                    seq = step.frame.seq
+                    if seq != self._last_seq:
+                        self._last_seq = seq
+                        self._update_step(step)
+        self.root.after(30, self._poll)
+
+    def _update_info(self, w: Worker):
+        parts = [f"{k}: {v}" for k, v in w.info.items()]
+        if w.pipeline is not None and w.pipeline.source.intrinsics is not None:
+            parts.append(f"intr: {w.pipeline.source.intrinsics}")
+        self._info_text.set("\n".join(parts))
+
+    def _update_step(self, step):
+        payload = step.result.payload
+        self._ui_tick += 1
+        if step.frame.intrinsics is not None and step.frame.seq % 30 == 0:
+            self._info_text.set(self._info_text.get().rsplit("\nintr:", 1)[0]
+                                + f"\nintr: {step.frame.intrinsics}")
+
+        errs = validate_payload(payload) if self._ui_tick % 10 == 1 else []
+        single = (step.result.diag or {}).get("single_finger")
+        extra = f" | single={single}" if single else ""
+        self._status_text.set(
+            f"{payload['status']} | gesture={payload['gesture']}"
+            f"({step.gesture_conf:.2f}){extra} | valid={payload['valid_landmark_count']}/21"
+            f" | fps={step.fps:.1f}" + (f" | SCHEMA:{errs}" if errs else ""))
+
+        fa = payload["finger_angles"]
+        for name in FINGERS:
+            a = fa.get(name)
+            vals = (name, "-", "-", "-")
+            if a:
+                vals = (name, *[("%.1f" % a[j]) if a.get(j) is not None else "-"
+                                for j in ("mcp", "pip", "dip")])
+            self.tree.item(name, values=vals)
+
+        if self._ui_tick % 3 == 1:          # JSON 面板降到 10 Hz，省下主线程时间
+            self.json_text.delete("1.0", tk.END)
+            self.json_text.insert("1.0", json.dumps(payload, ensure_ascii=False, indent=2))
+        self._refresh_view(step)
+
+    def _refresh_view(self, step=None):
+        if step is None:
+            return
+        if self._depth_view.get():
+            img = draw_depth_preview(step.frame.depth_m, self.cfg["depth"]["z_min"],
+                                     self.cfg["depth"]["z_max"])
+        else:
+            img = step.annotated
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        cw = max(self.canvas.winfo_width(), 320)
+        ch = max(self.canvas.winfo_height(), 240)
+        pil = Image.fromarray(rgb).resize((cw, ch), Image.BILINEAR)
+        self._img_ref = ImageTk.PhotoImage(pil)
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, anchor=tk.NW, image=self._img_ref)
+
+    # ------------------------------------------------------------------
+    def on_close(self):
+        self.stop()
+        self.root.destroy()
+        sys.stdout.flush()
+        os._exit(0)      # 跳过 MediaPipe 退出时的联网统计上报（无网会卡几十秒）
+
+
+def main():
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=os.path.join(ROOT, "config.json"))
+    ap.add_argument("--source", choices=["camera", "synthetic"], default=None)
+    ap.add_argument("--autostart", action="store_true", help="启动后立即开始采集")
+    ap.add_argument("--gesture", default=None, help="手动手势（覆盖分类网络）")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    if args.source:
+        cfg["source"]["type"] = args.source
+    if args.gesture:
+        cfg["gesture"]["mode"] = "manual"
+        cfg["gesture"]["manual_class"] = args.gesture
+
+    root = tk.Tk()
+    app = App(root, cfg)
+    root.protocol("WM_DELETE_WINDOW", app.on_close)
+    if args.autostart:
+        root.after(300, app.start)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,9 @@
+# 运行必需（已在本机 .venv 中装好，Windows + Python 3.12 实测通过）
+pyorbbecsdk2>=2.1.3
+numpy>=2.1          # pyorbbecsdk2 在 py3.12 上要求 numpy>=2.1
+opencv-python>=4.10
+mediapipe==0.10.35  # Tasks API（HandLandmarker）；1.x 也可用，但接口变化需回归
+pillow>=9.0
+
+# 可选：训练好的手势分类网络（ONNX）
+# onnxruntime>=1.17

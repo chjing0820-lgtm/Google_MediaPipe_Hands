@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# IDE / OS
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+
+# 运行期日志（SDK 输出，会不断增长）
+Log/OrbbecSDK.log.txt
+Log/*.log.txt
+
+# 临时产物
+*.tmp
+*.bak

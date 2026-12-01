@@ -1,0 +1,66 @@
+{
+  "depth": {
+    "z_min": 0.2,
+    "z_max": 1.5,
+    "patch_radius": 2,
+    "min_valid_pixels": 8,
+    "edge_repair": true,
+    "edge_repair_tol_m": 0.12,
+    "repair_step_px": 2,
+    "repair_max_shift_px": 8,
+    "repair_radius": 3
+  },
+  "output": {
+    "position_decimals": 4,
+    "angle_decimals": 2
+  },
+  "camera": {
+    "width": 640,
+    "height": 480,
+    "fps": 30,
+    "color_format": "MJPG",
+    "timeout_ms": 100,
+    "warmup_frames": 5,
+    "auto_restart": true,
+    "restart_after_miss": 20,
+    "min_fps_restart": 18.0,
+    "max_restarts": 5
+  },
+  "mediapipe": {
+    "max_hands": 1,
+    "model_path": "models/hand_landmarker.task",
+    "min_detection_confidence": 0.5,
+    "min_presence_confidence": 0.5,
+    "min_tracking_confidence": 0.5,
+    "input_width": 320,
+    "input_height": 240,
+    "async": true,
+    "max_landmark_age_ms": 150
+  },
+  "gesture": {
+    "engine": "geometry3d",
+    "mode": "auto",
+    "manual_class": "5_finger",
+    "onnx_model": "",
+    "temporal_window": 5,
+    "allow_single_finger": true
+  },
+  "gesture3d": {
+    "extend_straightness": 0.9,
+    "extend_curl_deg": 60.0,
+    "extend_reach_ratio": 1.45,
+    "reach_min_straightness": 0.8,
+    "fold_straightness": 0.72,
+    "fold_curl_deg": 75.0,
+    "min_extended": 2
+  },
+  "smoothing": {
+    "enabled": false,
+    "alpha": 0.5
+  },
+  "source": {
+    "type": "camera",
+    "synthetic_speed": 1.0,
+    "synthetic_invalid": []
+  }
+}
