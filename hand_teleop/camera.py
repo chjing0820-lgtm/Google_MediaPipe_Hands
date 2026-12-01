@@ -99,6 +99,9 @@ class Gemini2Camera:
         self.restart_after_miss = max(3, int(c.get("restart_after_miss", 20)))
         self.min_fps_restart = float(c.get("min_fps_restart", 18.0))
         self.max_restarts = int(c.get("max_restarts", 5))
+        lz = c.get("laser", {}) or {}
+        self.laser_enabled = bool(lz.get("enabled", True))
+        self.laser_energy = int(lz.get("energy_level", 0) or 0)
 
         self._pipeline = None
         self._device = None
@@ -121,6 +124,35 @@ class Gemini2Camera:
     def intrinsics(self) -> Optional[Intrinsics]:
         return self._intr
 
+    def _apply_laser(self) -> None:
+        """
+        开关激光投射器。Gemini 2 的深度靠双目 + 红外结构光去补纹理，
+        关掉激光后皮肤、白墙、衣裳这类弱纹理表面会大面积丢深度，手指边缘尤其明显。
+        这里只读一次现值，仅在需要时写入，写完回读；任何失败都记录而不抛出。
+        """
+        st: dict = {}
+        try:
+            from pyorbbecsdk import OBPropertyID as P
+            cur = int(self._device.get_int_property(P.OB_PROP_LASER_BOOL))
+            st["before"] = cur
+            want = 1 if self.laser_enabled else 0
+            if cur != want:
+                self._device.set_int_property(P.OB_PROP_LASER_BOOL, want)
+            st["after"] = int(self._device.get_int_property(P.OB_PROP_LASER_BOOL))
+
+            hw = int(self._device.get_int_property(P.OB_PROP_LASER_HW_ENERGY_LEVEL_INT))
+            st["hw_level"] = hw
+            if self.laser_energy > 0 and st["after"] == 1:
+                lvl = max(1, min(self.laser_energy, max(1, hw)))
+                if int(self._device.get_int_property(P.OB_PROP_LASER_ENERGY_LEVEL_INT)) != lvl:
+                    self._device.set_int_property(P.OB_PROP_LASER_ENERGY_LEVEL_INT, lvl)
+            if st["after"] == 1:
+                st["level"] = int(self._device.get_int_property(P.OB_PROP_LASER_ENERGY_LEVEL_INT))
+            st["ldp"] = int(self._device.get_int_property(P.OB_PROP_LDP_BOOL))
+        except Exception as exc:      # 属性不支持 / 设备忙 → 保留原状
+            st["error"] = str(exc)
+        self._info["laser"] = st
+
     def start(self) -> dict:
         from pyorbbecsdk import (Config, OBAlignMode, OBFormat,
                                  OBFrameAggregateOutputMode, OBSensorType, Pipeline)
@@ -137,6 +169,9 @@ class Gemini2Camera:
             "firmware": str(di.get_firmware_version()),
             "connection": str(di.get_connection_type()),
         }
+
+        # ---- 激光/结构光投射器：默认打开，提升皮肤、白墙等弱纹理表面的深度 ----
+        self._apply_laser()
 
         cfg = Config()
         color_list = self._pipeline.get_stream_profile_list(OBSensorType.COLOR_SENSOR)

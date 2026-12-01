@@ -8,7 +8,20 @@
     "edge_repair_tol_m": 0.12,
     "repair_step_px": 2,
     "repair_max_shift_px": 8,
-    "repair_radius": 3
+    "repair_radius": 3,
+    "temporal_window": 5,
+    "temporal_max_jump_m": 0.05,
+    "tip_extrapolate": true,
+    "palm_plane_fill": true,
+    "palm_plane_tol_m": 0.1,
+    "palm_plane_resid_m": 0.03
+  },
+  "landmark_filter": {
+    "enabled": true,
+    "min_cutoff": 1.0,
+    "beta": 0.5,
+    "d_cutoff": 1.0,
+    "reset_jump_px": 60.0
   },
   "output": {
     "position_decimals": 4,
@@ -24,7 +37,11 @@
     "auto_restart": true,
     "restart_after_miss": 20,
     "min_fps_restart": 18.0,
-    "max_restarts": 5
+    "max_restarts": 5,
+    "laser": {
+      "enabled": true,
+      "energy_level": 0
+    }
   },
   "mediapipe": {
     "max_hands": 1,
@@ -50,7 +67,8 @@
     "canned_min_score": 0.55,
     "canned_override_conf": 0.45,
     "orientation_margin_px": 6.0,
-    "min_decided_fingers": 4
+    "min_decided_fingers": 4,
+    "min_valid_points": 16
   },
   "gesture": {
     "engine": "geometry3d",

@@ -52,12 +52,14 @@ class Worker(threading.Thread):
         self.latest = None
         self.error = ""
         self.info = {}
-        self._stop = threading.Event()
+        # 注意：不能叫 _stop —— threading.Thread 自己有一个 _stop() 内部方法，
+        # 同名会被这个 Event 覆盖，join() 时抛 TypeError: 'Event' object is not callable
+        self._stop_evt = threading.Event()
         self._snap_q: "queue.Queue[str]" = queue.Queue()
         self.pipeline = None
 
     def stop(self):
-        self._stop.set()
+        self._stop_evt.set()
 
     def request_snapshot(self, base_dir: str):
         self._snap_q.put(base_dir)
@@ -72,7 +74,7 @@ class Worker(threading.Thread):
             self.error = f"{e}"
             return
         try:
-            while not self._stop.is_set():
+            while not self._stop_evt.is_set():
                 try:
                     base = self._snap_q.get_nowait()
                 except queue.Empty:
@@ -225,6 +227,9 @@ class App:
         if self.worker is not None:
             self.worker.stop()
             self.worker.join(timeout=3)
+            if self.worker.is_alive():
+                # 相机 read / MediaPipe 释放偶尔会卡住，这里不强等；daemon 线程随进程退出
+                print("[WARN] 采集线程 3 s 内未退出，继续关闭界面")
             self.worker = None
         self.btn_start.configure(state=tk.NORMAL)
         self.btn_stop.configure(state=tk.DISABLED)
@@ -258,7 +263,16 @@ class App:
         self.root.after(30, self._poll)
 
     def _update_info(self, w: Worker):
-        parts = [f"{k}: {v}" for k, v in w.info.items()]
+        def fmt(k, v):
+            if k == "laser" and isinstance(v, dict):
+                on = "ON" if v.get("after") == 1 else "OFF"
+                extra = [f"level {v['level']}" if "level" in v else "",
+                         f"ldp {v['ldp']}" if "ldp" in v else ""]
+                extra = ", ".join(x for x in extra if x)
+                return f"laser: {on}" + (f" ({extra})" if extra else "") \
+                       + (f" [{v['error']}]" if v.get("error") else "")
+            return f"{k}: {v}"
+        parts = [fmt(k, v) for k, v in w.info.items()]
         if w.pipeline is not None and w.pipeline.source.intrinsics is not None:
             parts.append(f"intr: {w.pipeline.source.intrinsics}")
         self._info_text.set("\n".join(parts))
@@ -319,9 +333,19 @@ class App:
 
     # ------------------------------------------------------------------
     def on_close(self):
-        self.stop()
-        self.root.destroy()
-        sys.stdout.flush()
+        try:
+            self.stop()
+        except Exception as e:
+            print(f"[WARN] 停止时出错（忽略）：{e}")
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
         os._exit(0)      # 跳过 MediaPipe 退出时的联网统计上报（无网会卡几十秒）
 
 

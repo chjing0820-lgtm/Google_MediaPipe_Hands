@@ -52,6 +52,7 @@ Google_MediaPipe_Hands/
 │  ├─ camera.py                 # Gemini2 采集（硬件 D2C、mm→m、逐帧内参）
 │  ├─ detector.py               # MediaPipe GestureRecognizer（默认）/ HandLandmarker
 │  ├─ handpose.py               # 语义手势识别（19 类，3D 几何 + 官方 canned 融合）
+│  ├─ jitter.py                 # 21 点一欧元滤波（压 2D 抖动）
 │  ├─ gesture.py                # 手势分类（ONNX 插件 + 几何回退）
 │  ├─ depth_sampler.py          # 步骤1：5×5 中值深度
 │  ├─ kinematics.py             # 步骤2/3/5：反投影、关节角、腕部旋转矩阵
@@ -65,8 +66,10 @@ Google_MediaPipe_Hands/
 │  ├─ capture_dataset.py        # 采集手势数据集（训练分类网络用）
 │  ├─ compare_gesture_2d_3d.py  # 2D 旧判据 vs 3D 新判据对比图（真实手照片）
 │  ├─ check_handpose.py         # 离线语义手势验证（照片 → 类别，出对照图）
+│  ├─ depth_quality.py          # 深度质量诊断（激光开/关 A/B）
+│  ├─ stability_test.py         # 手势稳定性实测（真机 + 手）
 │  └─ window_shot.py            # 窗口截图（开发自检）
-├─ tests/test_core.py           # 90 项算法自检（无相机、无 GUI 依赖）
+├─ tests/test_core.py           # 101 项算法自检（无相机、无 GUI 依赖）
 ├─ snapshots/                   # GUI 快照输出
 └─ Log/                         # 离线演示与自检图片
 ```
@@ -106,7 +109,7 @@ cd /d D:\WorkFiles\Orbbec_Gemini2\Google_MediaPipe_Hands
 run_tests.bat
 ```
 
-期望输出以 `全部通过` 结尾（当前 90 项），覆盖：深度 5×5 中值/8 像素下限/0.2–1.5 m 范围、反投影、关节角定义、手势门控、单指（任意一指）、语义手势（手掌/握拳/剪刀手/竖拇指/中指/OK/ILY/摇滚/沙卡/手枪/三指/四指）、旋转矩阵正交性与 det=+1、JSON 规范、合成手端到端精度（3D < 3 mm、角度 < 1.5°）、unknown / insufficient_depth 分支。
+期望输出以 `全部通过` 结尾（当前 101 项），覆盖：深度 5×5 中值/8 像素下限/0.2–1.5 m 范围、反投影、关节角定义、手势门控、单指（任意一指）、语义手势（手掌/握拳/剪刀手/竖拇指/中指/OK/ILY/摇滚/沙卡/手枪/三指/四指）、旋转矩阵正交性与 det=+1、JSON 规范、合成手端到端精度（3D < 3 mm、角度 < 1.5°）、unknown / insufficient_depth 分支。
 
 **第 2 步：合成数据端到端（不需要相机）**
 
@@ -364,7 +367,7 @@ finally:
 
 ---
 
-## 13. 常用手势识别（包版本 1.1.0）
+## 13. 常用手势识别（包版本 1.2.0）
 
 关键点链路已经很准，所以手势识别**不重训网络**，而是在"21 点 3D 坐标"上做几何判定，再与 MediaPipe 官方 canned 分类器融合。这是工业界最常用的两条路子（rule-based on landmarks + pretrained classifier），代价小、可解释、可调参。
 
@@ -450,3 +453,54 @@ finally:
 - 叠加图首行：`pose: open_palm (1.00) gesture: 5_finger`。
 - 命令行：`main.py --quiet` 每行追加 `pose=`；`--gesture` 可选值为规范 6 类 + 19 个语义类。
 - `hand_pose` 是**新增字段**，`gesture` 仍是规范 `{n}_finger`，旧的 JSON 解析方不用改；要用语义手势就订阅 `hand_pose`。
+
+---
+
+## 14. 深度 / 激光 / IR：用相机自身能力压手势抖动（本地迭代，未发布）
+
+Gemini 2 是双目 + 红外结构光（激光投射器）+ 硬件 D2C，深度本身可用，但有三处会让手势"时对时错"：
+
+1. **激光默认是关的**（本机实测 `OB_PROP_LASER_BOOL = 0`）。皮肤、白墙、深色衣料这类弱纹理表面没有投射纹理，双目匹配直接失败，手指边缘大面积丢深度。
+2. **指尖深度经常缺失**（TIP 落在手轮廓外沿），五指状态在"伸直/蜷曲"阈值上来回翻。
+3. **腕点压在袖口/桌沿**，`wrist=null` → 整帧 `insufficient_depth`，GUI 直接红字 `NO VALID CONTROL OUTPUT`。
+4. 另外 MediaPipe 2D 关键点本身就抖 1–3 px，3D 反投影后是毫米级跳动。
+
+对应的四层处理（都可单独关，便于 A/B）：
+
+| 层 | 机制 | 配置 | 默认 |
+|---|---|---|---|
+| 硬件 | 开激光投射器（只读现值，必要时写入，失败不改） | `camera.laser.enabled` / `energy_level` | `true` / 保持设备档位 |
+| 2D | 21 点一欧元滤波（低速强平滑、快动手不拖影，单帧跳 >60 px 自动重置） | `landmark_filter.*` | `true` |
+| 深度 | 逐关键点跨帧中值（±5 mm 抖动压到 ±1.5 mm） | `depth.temporal_window` / `temporal_max_jump_m` | `5` / `0.05` |
+| 深度 | 指尖 Z 用 pip→dip 线性外推补齐 | `depth.tip_extrapolate` | `true` |
+| 深度 | 腕点/拇指根用 4 个 MCP 拟合掌面外推补齐（残差 >3 cm 就放弃） | `depth.palm_plane_fill` 等 | `true` |
+| 决策 | 有效点 < 16 时**冻结**手势，不在坏帧上投票跳变 | `handpose.min_valid_points` | `16` |
+
+### 14.1 两个测试程序
+
+```bat
+:: 1) 深度质量：同场景激光开关各跑一次，比较有效占比与时间噪声
+.venv\Scripts\python.exe tools\depth_quality.py --frames 90 --laser 0
+.venv\Scripts\python.exe tools\depth_quality.py --frames 90 --laser 1
+
+:: 2) 手势稳定性：需要把手放进画面，跑 15 s，打印切换率/最长稳定/关节角抖动
+.venv\Scripts\python.exe tools\stability_test.py --seconds 15
+.venv\Scripts\python.exe tools\stability_test.py --seconds 15 --laser 0    :: A/B
+```
+
+`stability_test.py` 的判读口径：`切换率 < 10%` 视为稳定，`最长稳定 ≥ 1 s` 说明投票窗口够用；关节角 `mcp` 抖动 std 反映滤波效果（合成实验里 4.43° → 1.16°）。明细写 `Log\stability_*.jsonl`，两份配置可以直接 diff。
+
+### 14.2 本机实测（无手场景，1.4 m 室内）
+
+| 条件 | 0.2–1.5 m 有效占比 | 中央 ROI | 时间噪声 MAD 中位 |
+|---|---|---|---|
+| 激光关 | 0.056 / 0.057 | 0.016 / 0.012 | 5.0 / 4.0 mm |
+| 激光开 | 0.061 / 0.064 | 0.024 / 0.022 | 5.0 / 5.0 mm |
+
+近场覆盖率提升 10–80%，噪声基本不变——激光是"补纹理"，不是"降噪声"，所以噪声要靠时序中值那一层。**皮肤/袖口处的真实增益需要用 `depth_quality.py` 对着手测**，室内远景不能代表。
+
+### 14.3 仍然存在的限制
+
+- 掌面外推假设手腕与四个 MCP 共面；手腕大幅翻转（手背朝镜头）时会被残差门限拒绝，回到 `wrist=null`。
+- 指尖外推只补 Z，不补像素；TIP 关键点本身偏 5 px 时（侧向手势），角度仍会偏。
+- 若激光打开后出现深度"斑点噪声"（结构光散斑），把 `camera.laser.enabled=false` 或降 `energy_level` 复测。

@@ -117,6 +117,19 @@ class HandTeleopSolver:
         self._gwin = win
         self._pose_on = bool((self.cfg.get("handpose") or {}).get("enabled", True))
 
+        # 深度时序中值 + 指尖外推 + 深度质量门（用深度信息压手势抖动）
+        dcfg = self.cfg.get("depth", {})
+        self._zwin = max(0, int(dcfg.get("temporal_window", 0) or 0))
+        self._zjump = float(dcfg.get("temporal_max_jump_m", 0.05))
+        self._zhist: list = [deque(maxlen=max(2, self._zwin)) for _ in range(21)]
+        self._tip_extrap = bool(dcfg.get("tip_extrapolate", True))
+        self._min_valid = int((self.cfg.get("handpose") or {}).get("min_valid_points", 0) or 0)
+
+        # 关键点一欧元滤波（2D 抖动是手势抖动的另一个主因）
+        from .jitter import LandmarkFilter
+        jcfg = self.cfg.get("landmark_filter", {}) or {}
+        self._ljf = LandmarkFilter(jcfg) if jcfg.get("enabled", True) else None
+
     # ------------------------------------------------------------------
     # 步骤 1：深度查询（含边缘修复）
     # ------------------------------------------------------------------
@@ -181,8 +194,85 @@ class HandTeleopSolver:
         return z, counts, used_uv, src, relaxed
 
     # ------------------------------------------------------------------
-    def _stabilize_gesture(self, raw: str) -> str:
-        """多数投票：连续窗口内同一类别过半才切换，避免逐帧抖动。"""
+    def _temporal_depth(self, z: np.ndarray) -> tuple:
+        """逐关键点跨帧中值：同一像素的深度在 30 fps 下抖动常达 ±10 mm，取中值即可压住。"""
+        out = np.asarray(z, dtype=np.float64).copy()
+        n = 0
+        for k in range(21):
+            zk = float(out[k])
+            if not np.isfinite(zk) or zk <= 0.0:
+                continue
+            h = self._zhist[k]
+            if h and abs(zk - float(np.median(h))) > self._zjump:
+                h.clear()                  # 手在动 / 换了手 → 重新积累，别把旧深度拖进来
+            h.append(zk)
+            if len(h) >= 2:
+                out[k] = float(np.median(h))
+                n += 1
+        return out, n
+
+    def _extrapolate_tips(self, z: np.ndarray, src: list) -> int:
+        """指尖深度拿不到时，用 pip→dip 的线性延长估计 TIP 的 Z（只补 Z）。"""
+        if not self._tip_extrap:
+            return 0
+        dcfg = self.cfg["depth"]
+        zmin, zmax = float(dcfg["z_min"]), float(dcfg["z_max"])
+        n = 0
+        for _name, chain in FINGER_CHAINS.items():
+            _mcp, pip, dip, tip = chain
+            if np.isfinite(z[tip]):
+                continue
+            if np.isfinite(z[pip]) and np.isfinite(z[dip]):
+                zt = 2.0 * float(z[dip]) - float(z[pip])
+                if zmin <= zt <= zmax and abs(zt - float(z[dip])) <= 0.06:
+                    z[tip] = zt
+                    src[tip] = "extrap"
+                    n += 1
+        return n
+
+    def _palm_plane_fill(self, z: np.ndarray, src: list, pts: np.ndarray) -> int:
+        """
+        腕点/拇指根落在袖子或轮廓外时，用四个 MCP 拟合掌面，再把这些点按掌面外推补 Z。
+        这是"腕部 null → 整帧 insufficient_depth"的主要补丁：手掌明明有深度，
+        只是腕点正好压在衣服边沿。
+        """
+        if not bool(self.cfg["depth"].get("palm_plane_fill", True)):
+            return 0
+        dcfg = self.cfg["depth"]
+        zmin, zmax = float(dcfg["z_min"]), float(dcfg["z_max"])
+        tol = float(dcfg.get("palm_plane_tol_m", 0.10))
+        resid_max = float(dcfg.get("palm_plane_resid_m", 0.03))
+        mcp_ids = (5, 9, 13, 17)
+        avail = [k for k in mcp_ids if np.isfinite(z[k]) and z[k] > 0]
+        if len(avail) < 3:
+            return 0
+        A = np.column_stack([pts[avail, 0], pts[avail, 1], np.ones(len(avail))])
+        b = np.asarray([z[k] for k in avail], dtype=np.float64)
+        try:
+            coef, *_ = np.linalg.lstsq(A, b, rcond=None)
+        except np.linalg.LinAlgError:
+            return 0
+        resid = float(np.max(np.abs(A @ coef - b)))
+        if resid > resid_max:          # 四个 MCP 不共面（手在斜着）→ 不外推
+            return 0
+        ref = float(np.median(b))
+        n = 0
+        for k in (0, 1):
+            if np.isfinite(z[k]) and z[k] > 0:
+                continue
+            zk = float(coef[0] * pts[k][0] + coef[1] * pts[k][1] + coef[2])
+            if zmin <= zk <= zmax and abs(zk - ref) <= tol:
+                z[k] = zk
+                src[k] = "plane"
+                n += 1
+        return n
+
+    # ------------------------------------------------------------------
+    def _stabilize_gesture(self, raw: str, quality_ok: bool = True) -> str:
+        """多数投票：连续窗口内同一类别过半才切换，避免逐帧抖动。
+        深度质量不足时冻结在上一稳定类别，不再投票（避免在坏帧上反复跳）。"""
+        if not quality_ok:
+            return self._gstable
         self._ghist.append(raw)
         need = min(len(self._ghist), max(2, self._gwin // 2 + 1))
         best, cnt = Counter(self._ghist).most_common(1)[0]
@@ -190,8 +280,10 @@ class HandTeleopSolver:
             self._gstable = best
         return self._gstable
 
-    def _stabilize_pose(self, raw: str) -> str:
+    def _stabilize_pose(self, raw: str, quality_ok: bool = True) -> str:
         """语义手势同样做多数投票（窗口与 gesture 一致）。"""
+        if not quality_ok:
+            return self._pstable
         self._phist.append(raw)
         need = min(len(self._phist), max(2, self._gwin // 2 + 1))
         best, cnt = Counter(self._phist).most_common(1)[0]
@@ -202,7 +294,8 @@ class HandTeleopSolver:
     # ------------------------------------------------------------------
     def solve(self, depth_m: np.ndarray, landmarks_px: np.ndarray,
               intrinsics: Intrinsics, gesture: Optional[str] = None,
-              canned: Optional[str] = None, canned_score: float = 0.0) -> TeleopResult:
+              canned: Optional[str] = None, canned_score: float = 0.0,
+              t: Optional[float] = None) -> TeleopResult:
         t0 = time.perf_counter()
         if gesture is not None and gesture not in VALID_GESTURES:
             gesture = "unknown"
@@ -213,10 +306,20 @@ class HandTeleopSolver:
         if not intrinsics.is_valid():
             raise ValueError("相机内参无效，无法反投影")
 
+        # ---- 关键点一欧元滤波（压 2D 抖动，3D 与手势判据随之稳定） ----
+        if self._ljf is not None:
+            pts = self._ljf.apply(pts, time.perf_counter() if t is None else float(t))
+
         # ---- 步骤 1：深度查询（5×5 中值，0.2–1.5 m；必要时边缘修复） ----
         z, counts, used_uv, src, relaxed = self._sample_landmarks(depth_m, pts)
+        z_filt = 0
+        if self._zwin >= 2:
+            z, z_filt = self._temporal_depth(z)
+        z_extrap = self._extrapolate_tips(z, src)
+        z_plane = self._palm_plane_fill(z, src, pts)
         valid_mask = np.isfinite(z) & (z > 0)
         valid_count = int(valid_mask.sum())
+        quality_ok = valid_count >= self._min_valid      # 深度点太少 → 手势冻结
 
         # ---- 步骤 2：反投影（用实际采样的像素，修复点取挪位后的坐标） ----
         p3 = np.full((21, 3), np.nan, dtype=np.float64)
@@ -243,14 +346,14 @@ class HandTeleopSolver:
             if self._pose_on:
                 pose_info = classify_handpose(p3, pts, g_detail, self.cfg,
                                               canned=canned, canned_score=canned_score)
-            pose_cls = self._stabilize_pose(pose_info["pose"])
+            pose_cls = self._stabilize_pose(pose_info["pose"], quality_ok)
             if pose_cls != "unknown" and legacy_raw != "unknown":
                 g_raw = legacy_raw      # 能映射到规范 {n}_finger 时仍输出规范类别（兼容老下游）
             elif pose_cls != "unknown":
                 g_raw = pose_cls        # 握拳/OK/捏合等规范外类别直接输出语义名
             else:
                 g_raw = "unknown"
-            gesture = self._stabilize_gesture(g_raw)
+            gesture = self._stabilize_gesture(g_raw, quality_ok)
             g_conf = float(pose_info["confidence"]) if pose_cls != "unknown" else float(legacy_conf)
         else:
             self._ghist.clear()
@@ -354,6 +457,11 @@ class HandTeleopSolver:
             "canned": canned,
             "canned_score": canned_score,
             "relaxed_points": relaxed,
+            "depth_temporal": z_filt,
+            "tip_extrapolated": z_extrap,
+            "palm_plane_filled": z_plane,
+            "landmark_filtered": self._ljf is not None,
+            "depth_quality_ok": quality_ok,
             "solve_ms": (time.perf_counter() - t0) * 1000.0,
         }
         return TeleopResult(payload=payload, diag=diag)
@@ -362,7 +470,8 @@ class HandTeleopSolver:
         """便捷入口：直接吃 CameraFrame + LandmarkResult（含官方 canned 结果）。"""
         return self.solve(frame.depth_m, landmarks.points_px, frame.intrinsics, gesture,
                           canned=getattr(landmarks, "canned", None),
-                          canned_score=float(getattr(landmarks, "canned_score", 0.0) or 0.0))
+                          canned_score=float(getattr(landmarks, "canned_score", 0.0) or 0.0),
+                          t=float(getattr(frame, "timestamp_s", 0.0) or 0.0))
 
     def null_result(self, gesture: str = "unknown") -> TeleopResult:
         """未检测到手 / 无法解算时的规范输出（全 null）。"""

@@ -168,6 +168,7 @@ def test_end_to_end(cfg):
     cfg2 = load_config(None)
     cfg2["source"]["synthetic_invalid"] = [20]
     cfg2["depth"]["edge_repair"] = False      # 关闭边缘修复，验证规范路径
+    cfg2["depth"]["tip_extrapolate"] = False  # 关闭指尖外推，验证 TIP 缺失即 null
     src2 = SyntheticHandSource(cfg2)
     frame2, lms2 = src2.render(0.0)
     solver_strict = HandTeleopSolver(cfg2)
@@ -221,6 +222,7 @@ def test_edge_repair(cfg):
     # 3) 关闭修复 → 回到严格版本，腕点判 invalid
     cfg_strict = load_config(None)
     cfg_strict["depth"]["edge_repair"] = False
+    cfg_strict["depth"]["palm_plane_fill"] = False   # 严格模式：不用掌面外推
     strict = HandTeleopSolver(cfg_strict)
     res3 = strict.solve(d, lms.points_px, frame.intrinsics, "5_finger")
     check("关闭修复后腕点 invalid（严格模式）",
@@ -423,6 +425,117 @@ def test_config_hard_limits():
     check("最少 8 个有效像素", cfg["depth"]["min_valid_pixels"] >= 8)
 
 
+def test_depth_stability(cfg):
+    """深度时序中值、指尖外推、深度质量门。"""
+    print("== 深度稳定性（时序中值 / 指尖外推 / 质量门） ==")
+    from hand_teleop.synthetic import SyntheticHandSource
+
+    # 1) 时序中值：同一手连跑 8 帧，人为给深度加 ±6 mm 抖动，
+    #    比较"逐帧直接用"与"跨帧中值"的逐点时间抖动
+    src = SyntheticHandSource(cfg)
+    frame, lms = src.render(0.0)
+    rng = np.random.default_rng(0)
+
+    cfg_raw = load_config(None)
+    cfg_raw["source"]["type"] = "synthetic"
+    cfg_raw["depth"]["temporal_window"] = 0
+
+    def run(use_filter):
+        solver = HandTeleopSolver(cfg if use_filter else cfg_raw)
+        seq = []
+        for _ in range(8):
+            d = frame.depth_m + (rng.uniform(-0.006, 0.006, frame.depth_m.shape)
+                                 .astype(np.float32) * (frame.depth_m > 0.0))
+            res = solver.solve(d, lms.points_px, frame.intrinsics, "5_finger")
+            seq.append([p["z"] if p["z"] else np.nan for p in res.diag["points"]])
+        return np.array(seq, dtype=np.float64), res
+
+    raw_seq, _ = run(False)
+    flt_seq, res_f = run(True)
+    raw_std = np.nanmedian(np.nanstd(raw_seq, axis=0))
+    flt_std = np.nanmedian(np.nanstd(flt_seq, axis=0))
+    check("时序中值已生效", res_f.diag["depth_temporal"] >= 15)
+    check("跨帧中值让深度抖动下降 ≥ 30%", flt_std < raw_std * 0.7)
+
+    # 2) 指尖外推：把小指/无名指 TIP 的深度挖成 0 → 应补回且 valid=21
+    d0 = frame.depth_m.copy()
+    for tip in (8, 12, 16, 20):
+        u = int(round(lms.points_px[tip][0])); v = int(round(lms.points_px[tip][1]))
+        d0[max(0, v - 4):v + 5, max(0, u - 4):u + 5] = 0.0
+    cfg_e = load_config(None)
+    cfg_e["source"]["type"] = "synthetic"
+    cfg_e["depth"]["edge_repair"] = False      # 只看外推，排除移位修复干扰
+    cfg_e["depth"]["temporal_window"] = 0
+    s2 = HandTeleopSolver(cfg_e)
+    res2 = s2.solve(d0, lms.points_px, frame.intrinsics, "5_finger")
+    check("指尖深度缺失被外推补齐", res2.diag["tip_extrapolated"] >= 4)
+    check("外推后 valid=21", res2.payload["valid_landmark_count"] == 21)
+    check("小指仍输出角度", res2.payload["finger_angles"]["pinky"] is not None)
+
+    # 3) 深度质量门：只剩 3 个点有效时手势应冻结（不跳变）
+    cfg_q = load_config(None)
+    cfg_q["source"]["type"] = "synthetic"
+    cfg_q["depth"]["edge_repair"] = False
+    cfg_q["depth"]["temporal_window"] = 0
+    cfg_q["depth"]["tip_extrapolate"] = False
+    cfg_q["handpose"]["min_valid_points"] = 16
+    s3 = HandTeleopSolver(cfg_q)
+    good = s3.solve(frame.depth_m, lms.points_px, frame.intrinsics, None)
+    check("质量良好时正常出 pose", good.diag["depth_quality_ok"] and
+          good.payload["hand_pose"]["class"] != "unknown")
+    sparse = frame.depth_m.copy()
+    sparse[:, :] = 0.0
+    for k in (0, 9, 10):                      # 只给 3 个点写深度
+        u = int(round(lms.points_px[k][0])); v = int(round(lms.points_px[k][1]))
+        sparse[v - 2:v + 3, u - 2:u + 3] = 0.6
+    bad = s3.solve(sparse, lms.points_px, frame.intrinsics, None)
+    check("深度不足时冻结在上一手势", bad.payload["hand_pose"]["class"] ==
+          good.payload["hand_pose"]["class"])
+    check("diag 标记质量不足", bad.diag["depth_quality_ok"] is False)
+
+    # 4) 关键点滤波：给 21 点逐帧 ±2 px 抖动，比较关节角时间抖动
+    src4 = SyntheticHandSource(cfg)
+    frame4, lms4 = src4.render(0.0)
+    rng4 = np.random.default_rng(7)
+
+    def angle_std(use_filter):
+        c = load_config(None)
+        c["source"]["type"] = "synthetic"
+        c["depth"]["temporal_window"] = 0
+        c["landmark_filter"]["enabled"] = use_filter
+        s = HandTeleopSolver(c)
+        vals = []
+        for i in range(30):
+            noisy = lms4.points_px + rng4.uniform(-2.0, 2.0, lms4.points_px.shape)
+            r = s.solve(frame4.depth_m, noisy, frame4.intrinsics, "5_finger", t=i / 30.0)
+            m = r.payload["finger_angles"]["middle"]
+            if m and m["mcp"] is not None:
+                vals.append(m["mcp"])
+        return float(np.std(vals)) if len(vals) > 5 else float("nan")
+
+    raw = angle_std(False)
+    flt = angle_std(True)
+    check("关键点滤波降低关节角抖动 ≥ 40%", flt < raw * 0.6)
+    print(f"       middle mcp std: 原始 {raw:.2f}° → 滤波 {flt:.2f}°")
+
+    # 5) 掌面外推：把腕点(0)与拇指根(1)深度挖掉 → 应补回且腕部位姿可用
+    cfg5 = load_config(None)
+    cfg5["source"]["type"] = "synthetic"
+    cfg5["depth"]["edge_repair"] = False
+    cfg5["depth"]["temporal_window"] = 0
+    cfg5["depth"]["tip_extrapolate"] = False
+    d5 = frame.depth_m.copy()
+    for k in (0, 1):
+        u = int(round(lms.points_px[k][0])); v = int(round(lms.points_px[k][1]))
+        d5[max(0, v - 5):v + 6, max(0, u - 5):u + 6] = 0.0
+    s5 = HandTeleopSolver(cfg5)
+    r5 = s5.solve(d5, lms.points_px, frame.intrinsics, "5_finger")
+    check("腕点深度被掌面外推补回", r5.diag["palm_plane_filled"] >= 1)
+    check("补回后腕部位姿可用",
+          r5.payload["wrist_pose"]["position"]["z"] is not None and
+          r5.payload["status"] == "ok")
+
+
 def main():
     cfg = load_config(None)
     cfg["source"]["type"] = "synthetic"
@@ -435,6 +548,7 @@ def main():
     test_edge_repair(cfg)
     test_gesture_3d(cfg)
     test_handpose(cfg)
+    test_depth_stability(cfg)
     test_gesture_heuristic()
     test_null_result(cfg)
     print()

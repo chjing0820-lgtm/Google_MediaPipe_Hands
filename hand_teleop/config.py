@@ -34,6 +34,23 @@ DEFAULT_CONFIG = {
         "repair_step_px": 2,
         "repair_max_shift_px": 8,
         "repair_radius": 3,        # 兜底 7×7
+        # 深度时序中值：同一关键点跨帧取中值，压掉深度图逐帧抖动（0/1 关闭）
+        "temporal_window": 5,
+        "temporal_max_jump_m": 0.05,
+        # 指尖深度缺失时，用 pip→dip 的线性延长补 TIP 的 Z（只补 Z，不动像素）
+        "tip_extrapolate": True,
+        # 腕点/拇指根落在袖子边缘时，用 4 个 MCP 拟合掌面外推补 Z
+        "palm_plane_fill": True,
+        "palm_plane_tol_m": 0.10,
+        "palm_plane_resid_m": 0.03,
+    },
+    # 关键点一欧元滤波：低速强平滑 / 快速移动不拖影
+    "landmark_filter": {
+        "enabled": True,
+        "min_cutoff": 1.0,        # Hz，越小越平滑（静止时压抖动）
+        "beta": 0.5,              # 速度增益：手快动时自动放宽
+        "d_cutoff": 1.0,
+        "reset_jump_px": 60.0,    # 单帧跳变超过该像素数 → 重置（换手）
     },
     # 输出精度
     "output": {
@@ -62,6 +79,11 @@ DEFAULT_CONFIG = {
         "restart_after_miss": 20,
         "min_fps_restart": 18.0,
         "max_restarts": 5,
+        # 激光/红外结构光投射器：弱纹理表面（皮肤、白墙）没有它深度会大面积缺失
+        "laser": {
+            "enabled": True,
+            "energy_level": 0,        # 0 = 保持设备当前档位；1..8 才写入（上限取设备 HW level）
+        },
     },
     # MediaPipe
     "mediapipe": {
@@ -96,6 +118,7 @@ DEFAULT_CONFIG = {
         "canned_override_conf": 0.45, # 几何置信度低于该值时才允许被官方结果覆盖
         "orientation_margin_px": 6.0, # 指尖相对指节的上下最小像素差
         "min_decided_fingers": 4,     # 至少几根指能判才出手势
+        "min_valid_points": 16,       # 深度有效点少于此值时冻结手势（避免跳变）
     },
     # 手势分类
     "gesture": {
