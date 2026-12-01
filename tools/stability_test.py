@@ -41,11 +41,15 @@ def main() -> int:
     ap.add_argument("--laser", type=int, default=None, help="1=开 0=关，缺省用 config")
     ap.add_argument("--gesture", default="", help="提示语，例如 ok / fist / 5_finger")
     ap.add_argument("--config", default=os.path.join(ROOT, "config.json"))
+    ap.add_argument("--ik", choices=["on", "off"], default=None,
+                    help="深度约束关节角求解 A/B（缺省用 config.json）")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
     if args.laser is not None:
         cfg["camera"]["laser"]["enabled"] = bool(args.laser)
+    if args.ik:
+        cfg.setdefault("solver", {})["ik_refine"] = (args.ik == "on")
     cfg["source"]["type"] = "camera"
 
     pipe = TeleopPipeline(cfg, source="camera")

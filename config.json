@@ -23,6 +23,16 @@
     "d_cutoff": 1.0,
     "reset_jump_px": 60.0
   },
+  "solver": {
+    "degenerate_sin": 0.05,
+    "ik_refine": true,
+    "ik_iters": 10,
+    "ik_step_m": 0.02,
+    "ik_len_blend": 1.0,
+    "ik_len_max_ratio": 0.25,
+    "ik_reg": 0.02,
+    "ik_max_dz_m": 0.06
+  },
   "output": {
     "position_decimals": 4,
     "angle_decimals": 2

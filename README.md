@@ -69,7 +69,7 @@ Google_MediaPipe_Hands/
 │  ├─ depth_quality.py          # 深度质量诊断（激光开/关 A/B）
 │  ├─ stability_test.py         # 手势稳定性实测（真机 + 手）
 │  └─ window_shot.py            # 窗口截图（开发自检）
-├─ tests/test_core.py           # 101 项算法自检（无相机、无 GUI 依赖）
+├─ tests/test_core.py           # 105 项算法自检（无相机、无 GUI 依赖）
 ├─ snapshots/                   # GUI 快照输出
 └─ Log/                         # 离线演示与自检图片
 ```
@@ -109,7 +109,7 @@ cd /d D:\WorkFiles\Orbbec_Gemini2\Google_MediaPipe_Hands
 run_tests.bat
 ```
 
-期望输出以 `全部通过` 结尾（当前 101 项），覆盖：深度 5×5 中值/8 像素下限/0.2–1.5 m 范围、反投影、关节角定义、手势门控、单指（任意一指）、语义手势（手掌/握拳/剪刀手/竖拇指/中指/OK/ILY/摇滚/沙卡/手枪/三指/四指）、旋转矩阵正交性与 det=+1、JSON 规范、合成手端到端精度（3D < 3 mm、角度 < 1.5°）、unknown / insufficient_depth 分支。
+期望输出以 `全部通过` 结尾（当前 105 项），覆盖：深度 5×5 中值/8 像素下限/0.2–1.5 m 范围、反投影、关节角定义、手势门控、单指（任意一指）、语义手势（手掌/握拳/剪刀手/竖拇指/中指/OK/ILY/摇滚/沙卡/手枪/三指/四指）、旋转矩阵正交性与 det=+1、JSON 规范、合成手端到端精度（3D < 3 mm、角度 < 1.5°）、unknown / insufficient_depth 分支。
 
 **第 2 步：合成数据端到端（不需要相机）**
 
@@ -504,3 +504,67 @@ Gemini 2 是双目 + 红外结构光（激光投射器）+ 硬件 D2C，深度�
 - 掌面外推假设手腕与四个 MCP 共面；手腕大幅翻转（手背朝镜头）时会被残差门限拒绝，回到 `wrist=null`。
 - 指尖外推只补 Z，不补像素；TIP 关键点本身偏 5 px 时（侧向手势），角度仍会偏。
 - 若激光打开后出现深度"斑点噪声"（结构光散斑），把 `camera.laser.enabled=false` 或降 `energy_level` 复测。
+
+## 15. 深度约束的关节角求解（`ik_refine`，可 A/B，本地迭代）
+
+### 15.1 问题
+
+像素由 MediaPipe 给（稳），深度由 D2C 给（有噪声）。反投影是
+
+\[ X=\frac{(u-c_x)z}{f_x},\quad Y=\frac{(v-c_y)z}{f_y} \]
+
+深度一抖，X、Y、Z 同时被缩放，指节向量的方向和长度一起变；关节角只看方向，所以角度跟着抖。
+
+### 15.2 做法
+
+真手指有一条硬约束：相邻指节骨长在时间上近似恒定。于是把"深度"当未知量解：
+
+- 未知量：pip / dip / tip 三个关节的深度 \(z_1,z_2,z_3\)，像素 \((u,v)\) 固定不动；
+- 约束：\(|P_{k+1}(z)-P_k(z)|=L_k\)，\(L_k\) 取最近 21 帧中值（抗噪）；
+- 正则：\(\sum (z_k-z_k^{\text{meas}})^2\) 小权重软约束，防病态；
+- 求解：坐标下降，步长 20 mm → 逐轮减半共 10 轮；
+- 安全阀：单帧单关节修正上限 60 mm，超过则整条手指放弃修正。
+
+像素不参与优化，所以 2D 精度不受影响；深度很准时解≈实测值（近似恒等变换），深度越差修正越明显。
+
+### 15.3 A/B 结果（合成手 + 注入深度噪声，20 帧，单位：度）
+
+| 噪声 σ | 平均关节角误差（关 / 开） | 改善 | middle pip 抖动（关 / 开） |
+|---|---|---|---|
+| 0 mm | 0.00 / 0.00 | — | 0.00 / 0.00 |
+| 2 mm | 1.05 / 0.72 | −31% | 0.92 / 0.51 |
+| 5 mm | 2.38 / 1.65 | −30% | 2.19 / 1.15 |
+| 8 mm | 3.70 / 3.29 | −11% | 3.41 / 2.20 |
+
+结论：2–5 mm 量级（Gemini 2 在 0.6–1 m 的典型噪声）误差降约三成，抖动降约四成；8 mm 以上收益递减，因为骨长先验本身也被污染。
+
+### 15.4 怎么 A/B
+
+```powershell
+.venv\Scripts\python.exe tools\ik_ab.py                 # 合成手 A/B 表
+.venv\Scripts\python.exe main.py --source camera --ik off --frames 300 --log Log\ik_off.jsonl
+.venv\Scripts\python.exe main.py --source camera --ik on  --frames 300 --log Log\ik_on.jsonl
+.venv\Scripts\python.exe tools\stability_test.py --seconds 15 --ik off
+.venv\Scripts\python.exe tools\stability_test.py --seconds 15 --ik on
+```
+
+`config.json` → `solver`：
+
+| 键 | 默认 | 含义 |
+|---|---|---|
+| `ik_refine` | true | 总开关 |
+| `ik_iters` | 10 | 坐标下降轮数 |
+| `ik_step_m` | 0.02 | 首轮步长（米） |
+| `ik_len_blend` | 1.0 | 骨长先验权重（1=纯时间中值） |
+| `ik_len_max_ratio` | 0.25 | 骨长突变阈值，超过判定换手并重置历史 |
+| `ik_reg` | 0.02 | 深度正则权重 |
+| `ik_max_dz_m` | 0.06 | 单关节单帧最大修正 |
+
+JSON 的 `diagnostics.ik_refined` 记录本帧生效的手指数量（0–5）。
+
+### 15.5 代价与限制
+
+- 耗时：合成源单帧 4.6 ms → 7.9 ms，约 +3.3 ms；真机 30 fps 仍有富余，但不再是"零成本"。
+- 只在手指"部分蜷曲/伸直"时收益明显；握拳时三关节挤在一起，骨长先验不稳，靠 `ik_max_dz_m` 保护。
+- 先验是时间中值，快速张合（<0.7 s 完成一次）会有轻微滞后。
+- 仍是"几何约束"而非学习式方法，不会自己变聪明；要比现有方案更有新意，需要自采数据 + 时序模型，而不是继续加规则。

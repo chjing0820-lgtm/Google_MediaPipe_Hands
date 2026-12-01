@@ -60,6 +60,14 @@ DEFAULT_CONFIG = {
     # 解算器行为
     "solver": {
         "degenerate_sin": 0.05,   # 0-5 / 0-17 夹角正弦小于该值 → 腕部姿态置 null
+        # 深度约束的关节角求解（IK refine）：可 A/B。详见 hand_teleop/ik.py
+        "ik_refine": True,
+        "ik_iters": 10,
+        "ik_step_m": 0.02,
+        "ik_len_blend": 1.0,
+        "ik_len_max_ratio": 0.25,
+        "ik_reg": 0.02,
+        "ik_max_dz_m": 0.06,
     },
     # 时序平滑（可选，默认关闭以保证逐帧输出与规范完全一致）
     "smoothing": {

@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 
@@ -536,6 +537,80 @@ def test_depth_stability(cfg):
           r5.payload["status"] == "ok")
 
 
+def test_ik_refine(cfg):
+    """深度约束关节角求解：注入深度噪声，比较 ik_refine 开/关的角度误差。"""
+    print("== 深度约束关节角求解（ik_refine A/B） ==")
+    from hand_teleop.synthetic import SyntheticHandSource
+
+    base = load_config(None)
+    base["source"]["type"] = "synthetic"
+    base["depth"]["temporal_window"] = 0
+    base["landmark_filter"]["enabled"] = False
+
+    src = SyntheticHandSource(base)
+    frame, lms = src.render(0.0)
+
+    # 参考值：无噪声
+    cfg_ref = copy.deepcopy((base))
+    cfg_ref["solver"]["ik_refine"] = False
+    ref = HandTeleopSolver(cfg_ref).solve(frame.depth_m, lms.points_px,
+                                          frame.intrinsics, "5_finger")
+    ref_ang = ref.payload["finger_angles"]
+
+    def eval_err(use_ik, sigma_mm, frames=20, seed=1):
+        c = copy.deepcopy((base))
+        c["solver"]["ik_refine"] = use_ik
+        s = HandTeleopSolver(c)
+        rng = np.random.default_rng(seed)
+        errs, series = [], []
+        for _ in range(frames):
+            d = frame.depth_m + (rng.normal(0.0, sigma_mm / 1000.0, frame.depth_m.shape)
+                                 * (frame.depth_m > 0.0)).astype(np.float32)
+            r = s.solve(d, lms.points_px, frame.intrinsics, "5_finger")
+            ang = r.payload["finger_angles"]
+            for f in ("thumb", "index", "middle", "ring", "pinky"):
+                for j in ("mcp", "pip", "dip"):
+                    a, b = ang[f][j], ref_ang[f][j]
+                    if a is not None and b is not None:
+                        errs.append(abs(a - b))
+            series.append([ang["middle"]["pip"] if ang["middle"] else None])
+        return float(np.mean(errs)), float(np.std([s[0] for s in series if s[0] is not None]))
+
+    print(f"       {'噪声':<8}{'无 IK 误差':<14}{'有 IK 误差':<14}{'改善':<8}{'抖动(无/有)'}")
+    for sigma in (2.0, 5.0, 8.0):
+        e0, s0 = eval_err(False, sigma, seed=1)
+        e1, s1 = eval_err(True, sigma, seed=1)
+        print(f"       {sigma:>4.0f} mm  {e0:>8.2f}°     {e1:>8.2f}°     "
+              f"{(1 - e1 / max(e0, 1e-6)) * 100:>5.0f}%   {s0:.2f}°/{s1:.2f}°")
+        if sigma == 5.0:
+            check("5 mm 噪声下 IK 让角度误差至少降 25%", e1 < e0 * 0.75)
+            check("5 mm 噪声下 IK 让 mcp 抖动下降", s1 < s0)
+
+    # 无噪声时不能把正确结果改坏
+    c0 = copy.deepcopy((base))
+    c0["solver"]["ik_refine"] = True
+    clean = HandTeleopSolver(c0).solve(frame.depth_m, lms.points_px,
+                                       frame.intrinsics, "5_finger")
+    worst = 0.0
+    for f in ("thumb", "index", "middle", "ring", "pinky"):
+        for j in ("mcp", "pip", "dip"):
+            a, b = clean.payload["finger_angles"][f][j], ref_ang[f][j]
+            if a is not None and b is not None:
+                worst = max(worst, abs(a - b))
+    check("无噪声时 IK 与原角度偏差 < 3°", worst < 3.0)
+
+    # 有噪声时应真的改动（diag 记录生效指头数）
+    c1 = copy.deepcopy((base))
+    c1["solver"]["ik_refine"] = True
+    s1 = HandTeleopSolver(c1)
+    rng = np.random.default_rng(7)
+    d = frame.depth_m + (rng.normal(0.0, 0.005, frame.depth_m.shape).astype(np.float32)
+                         * (frame.depth_m > 0.0))
+    for _ in range(3):
+        r = s1.solve(d, lms.points_px, frame.intrinsics, "5_finger")
+    check("diag 记录 IK 生效指头数（5 mm 噪声）", r.diag["ik_refined"] >= 1)
+
+
 def main():
     cfg = load_config(None)
     cfg["source"]["type"] = "synthetic"
@@ -549,6 +624,7 @@ def main():
     test_gesture_3d(cfg)
     test_handpose(cfg)
     test_depth_stability(cfg)
+    test_ik_refine(cfg)
     test_gesture_heuristic()
     test_null_result(cfg)
     print()

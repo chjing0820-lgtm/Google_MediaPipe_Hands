@@ -130,6 +130,10 @@ class HandTeleopSolver:
         jcfg = self.cfg.get("landmark_filter", {}) or {}
         self._ljf = LandmarkFilter(jcfg) if jcfg.get("enabled", True) else None
 
+        # 深度约束的关节角求解（A/B 开关 solver.ik_refine）
+        from .ik import FingerIK
+        self._ik = FingerIK(self.cfg) if bool(self.cfg.get("solver", {}).get("ik_refine", False)) else None
+
     # ------------------------------------------------------------------
     # 步骤 1：深度查询（含边缘修复）
     # ------------------------------------------------------------------
@@ -330,6 +334,9 @@ class HandTeleopSolver:
                                     intrinsics.cx, intrinsics.cy)
 
         # ---- 步骤 3：五指关节角（invalid → None） ----
+        ik_n = 0
+        if self._ik is not None:
+            p3, ik_n = self._ik.apply(p3, pts, intrinsics)
         angles = all_finger_angles(p3)
 
         # ---- 手势：3D 指节几何（主）+ 官方 canned 分类器（辅） ----
@@ -461,6 +468,7 @@ class HandTeleopSolver:
             "tip_extrapolated": z_extrap,
             "palm_plane_filled": z_plane,
             "landmark_filtered": self._ljf is not None,
+            "ik_refined": ik_n,
             "depth_quality_ok": quality_ok,
             "solve_ms": (time.perf_counter() - t0) * 1000.0,
         }

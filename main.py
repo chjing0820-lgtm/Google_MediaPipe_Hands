@@ -40,6 +40,8 @@ def parse_args():
     p.add_argument("--gesture", choices=list(VALID_GESTURES), default=None,
                    help="手动手势（覆盖自动识别）")
     p.add_argument("--quiet", action="store_true", help="不打印 JSON，只打印状态行")
+    p.add_argument("--ik", choices=["on", "off"], default=None,
+                   help="深度约束关节角求解 A/B 开关（覆盖 config.json 的 solver.ik_refine）")
     return p.parse_args()
 
 
@@ -51,6 +53,8 @@ def main() -> int:
     if args.gesture:
         cfg["gesture"]["mode"] = "manual"
         cfg["gesture"]["manual_class"] = args.gesture
+    if args.ik:
+        cfg.setdefault("solver", {})["ik_refine"] = (args.ik == "on")
 
     pipe = TeleopPipeline(cfg)
     log_f = None
