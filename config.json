@@ -16,10 +16,21 @@
     "palm_plane_tol_m": 0.1,
     "palm_plane_resid_m": 0.03
   },
+  "depth_preproc": {
+    "background_suppress": false,
+    "fg_margin_m": 0.28,
+    "fg_dilate_px": 15,
+    "bg_blend": 0.8,
+    "roi_enabled": false,
+    "roi_hand_size_m": 0.36,
+    "roi_min_px": 224,
+    "roi_smooth": 0.25,
+    "roi_deadband_px": 10.0
+  },
   "landmark_filter": {
     "enabled": true,
-    "min_cutoff": 1.0,
-    "beta": 0.5,
+    "min_cutoff": 1.5,
+    "beta": 0.8,
     "d_cutoff": 1.0,
     "reset_jump_px": 60.0
   },
@@ -43,7 +54,7 @@
     "height": 480,
     "fps": 30,
     "color_format": "MJPG",
-    "timeout_ms": 100,
+    "timeout_ms": 45,
     "warmup_frames": 5,
     "auto_restart": true,
     "restart_after_miss": 20,
@@ -51,7 +62,11 @@
     "max_restarts": 5,
     "laser": {
       "enabled": true,
-      "energy_level": 0
+      "energy_level": "auto"
+    },
+    "depth_filter": {
+      "hardware_enabled": true,
+      "hole_fill_px": 0
     }
   },
   "mediapipe": {
@@ -69,7 +84,8 @@
   },
   "handpose": {
     "enabled": true,
-    "pinch_ratio": 0.55,
+    "use_world_landmarks": false,
+    "pinch_ratio": 0.68,
     "pinch_index_out_min": 0.45,
     "pinch_index_straightness_max": 0.85,
     "fist_curl_deg": 100.0,
@@ -77,9 +93,11 @@
     "canned_enabled": true,
     "canned_min_score": 0.55,
     "canned_override_conf": 0.45,
+    "canned_strong_score": 0.7,
     "orientation_margin_px": 6.0,
     "min_decided_fingers": 4,
-    "min_valid_points": 16
+    "min_valid_points": 16,
+    "pose_source": "depth"
   },
   "gesture": {
     "engine": "geometry3d",
@@ -96,7 +114,8 @@
     "reach_min_straightness": 0.8,
     "fold_straightness": 0.72,
     "fold_curl_deg": 75.0,
-    "min_extended": 2
+    "min_extended": 2,
+    "cross_2d": true
   },
   "smoothing": {
     "enabled": false,
@@ -108,6 +127,3 @@
     "synthetic_invalid": []
   }
 }
-
-
-

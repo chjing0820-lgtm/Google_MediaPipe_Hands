@@ -608,3 +608,63 @@ JSON 的 `diagnostics.ik_refined` 记录本帧生效的手指数量（0–5）�
 - GUI 掉帧修复：`ImageTk.PhotoImage` 前改用 `cv2.resize`、画布原地换图（不再 `delete("all")`）、预览限 640 px、轮询 30 ms → 8 ms；实测面板 fps 30.1、显示刷新由 15.8 → 25.8 fps。
 - 新增 `tools/gui_perf.py`：分离 worker 与主线程计时，快速定位"卡"在求解还是画图。
 - 自检 105 项全绿（新增 `test_ik_refine`，含 2/5/8 mm A/B 断言）。
+
+## 17. v1.4（待真机验证，未发布）：语义手势准确率
+
+### 17.1 现场症状
+
+四张 GUI 实拍里，四个常见手势全部判错，而且都朝"手指伸得更多"的方向错：
+
+| 实际手势 | 系统判定 | 置信度 | 同一帧的关节角 |
+|---|---|---|---|
+| 剪刀手 yeah | `three_fingers` 三指伸直 | 0.78 | ring / pinky 为 `-` |
+| 握拳 | `thumbs_up` 竖大拇指 | 0.98 | 除拇指外全 `-` |
+| 食指向上 | `gun` 手枪 | 0.92 | middle / ring / pinky 为 `-` |
+| OK | `open_palm` 手掌 | 0.82 | 五指齐全，但食指 68.8°/29.0° 明显是弯的 |
+
+`valid=21/21` 却出现大量 `-`：像素点都在，缺的是**深度**。
+
+### 17.2 两个根因
+
+1. **手势判定根本没走 Gemini 2 的深度**。`handpose.use_world_landmarks` 原来是 `true`，于是 `pose_p3` 取的是 MediaPipe 的 world landmarks（纯视觉估计、没有真实米制尺度）。而 3D 判据里的 `reach = |TIP−腕|/|MCP−腕|`、拇指外展度 `|TIP−食指MCP|/掌宽` 全是**依赖真实尺度**的量，放在 world 坐标上就等于在猜。
+2. **指缝里采到了背景**。蜷曲手指的 DIP/TIP 落在掌心前方或指缝中，5×5 邻域里没有手指像素，中值就取到后面 6–14 cm 的背景。TIP 被拉到远侧后 `reach` 虚高 → 蜷曲被判成伸直（多算一根指），同时该指 4 点不再齐全 → GUI 的关节角整根显示 `-`。
+
+用合成手把这两个条件显式造出来即可复现：干净深度下 yeah→victory、食指→pointing、OK→ok；只把蜷曲指的 DIP/TIP 邻域改成背景，就立刻变成 `three_fingers` 和 `gun`——与现场完全一致。
+
+### 17.3 改动
+
+1. `handpose.pose_source: "depth"`（新默认，可选 `world`）：手势判定改用 Gemini 2 硬件 D2C 深度反投影的真实 3D；`use_world_landmarks` 保留作旧字段回退。
+2. `gesture3d.cross_2d: true`：新增 `_finger_state_2d`，四指用像素直线度
+   `straight_2d = |TIP − MCP| / Σ相邻关节像素距离`（透视投影近似保比，伸直 ≈0.95、蜷曲 ≈0.55–0.7），
+   完全不碰深度。3D 拿不到点时由它兜底；3D 说伸而 2D 明显蜷时以 2D 为准（`reach` 最容易被污染）。
+3. 拇指单独处理：`sep_2d = |TIP(4) − 食指MCP(5)| / 掌宽(5↔17)`，阈值 `≥0.80` 伸直、`≤0.62` 蜷曲。
+   拇指的"蜷"是内收贴掌而不是折弯，像素上照样是一条直线，直线度判不了它。
+4. 新增 `tools/pose_diag.py`：合成五种姿势（yeah / fist / 食指 / OK / 手掌）+ 人为把蜷曲指的 DIP/TIP 邻域写成背景，`--compare` 直接出 2D 交叉 on/off 对照表。
+
+### 17.4 A/B（合成手，0.60 m，背景比手远 6 cm）
+
+| 姿势 | 背景偏移 | 2D 交叉 off | 2D 交叉 on |
+|---|---|---|---|
+| yeah | 0.12 m | `three_fingers` ✗ 0.91 | `victory` ✓ 0.81 |
+| 握拳 | 0.12 m | `fist` ✓ 0.91 | `fist` ✓ 0.81 |
+| 食指向上 | 0.12 m | `gun` ✗ 0.91 | `pointing` ✓ 0.89 |
+| OK | 0.12 m | `ok` ✓ 0.94 | `ok` ✓ 0.94 |
+| 手掌 | 0.12 m | `open_palm` ✓ 0.35 | `open_palm` ✓ 1.00 |
+
+背景污染下判错：off 2 例 → on 0 例；干净深度下五种姿势的判定不变（无退化）。
+
+### 17.5 怎么复测
+
+```powershell
+.venv\Scripts\python.exe tools\pose_diag.py --compare          # 合成工况 A/B
+.venv\Scripts\python.exe main.py --source camera --frames 90 --quiet
+.venv\Scripts\python.exe tests\test_core.py                    # 112 项自检
+```
+
+单开关回退：`config.json → gesture3d.cross_2d`（关掉即回到 v1.3 行为）、`handpose.pose_source`（改回 `world`）。
+
+### 17.6 限制
+
+- 手指正对镜头（沿光轴）时 2D 投影缩短，`straight_2d` 会偏低；这种情形由 3D 的 `z_forward` 判据接管，`cross_2d` 不会误杀。
+- `pose_source=world` 时不做"指尖被拉到远侧"的深度污染分支（world 的 z 与深度无关），只保留"3D 伸 / 2D 蜷 → 以 2D 为准"。
+- 拇指的 0.80 / 0.62 阈值来自合成手比例，真机需按现场手型确认；GUI 里"图标 OK、实心 OK"若有一个判错，改这两个数即可。

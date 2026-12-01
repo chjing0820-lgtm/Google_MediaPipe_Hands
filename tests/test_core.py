@@ -611,6 +611,110 @@ def test_ik_refine(cfg):
     check("diag 记录 IK 生效指头数（5 mm 噪声）", r.diag["ik_refined"] >= 1)
 
 
+def test_depth_preproc_and_accuracy(cfg):
+    """深度前景抑制 / 自适应 ROI / 骨链边缘修复 / 3D 前指与 canned 融合。"""
+    print("== 深度前置利用与识别精度增强 ==")
+    from hand_teleop.depth_roi import DepthHandROI, suppress_background
+    from hand_teleop.gesture import finger_detail
+    from hand_teleop.handpose import classify_handpose
+
+    # 1) 背景软抑制：远景被衰减，前景与零值边缘被保护
+    img = np.full((240, 320, 3), 240, dtype=np.uint8)
+    depth = np.full((240, 320), 2.0, dtype=np.float32)       # 远景 2.0 m
+    depth[80:160, 120:200] = 0.55                            # 前景手部 0.55 m
+    depth[10:30, 10:30] = 0.0                                # 深度空洞
+    out, fg_z = suppress_background(img, depth, z_min=0.2, z_max=1.5, hand_z=0.55,
+                                    fg_margin_m=0.28, dilate_px=12, bg_blend=0.8)
+    check("锁定手深度后前景截止自动收紧", abs(fg_z - 0.83) < 1e-3)
+    check("前景像素完全保留", int(out[120, 160, 0]) == 240)
+    check("深度零值空洞不被涂黑", int(out[20, 20, 0]) == 240)
+    check("远景杂物被柔化向中性灰", int(out[220, 300, 0]) < 160)
+
+    # 2) 深度自适应 ROI 裁剪与坐标反算
+    roi_cfg = copy.deepcopy(cfg)
+    roi_cfg["depth_preproc"]["roi_enabled"] = True
+    roi_tracker = DepthHandROI(roi_cfg)
+    pts = np.zeros((21, 2), dtype=np.float32)
+    pts[:, 0] = np.linspace(290, 350, 21)
+    pts[:, 1] = np.linspace(210, 270, 21)
+    intr = Intrinsics(fx=520.0, fy=520.0, cx=320.0, cy=240.0, width=640, height=480)
+    roi_tracker.update(pts, hand_z=0.90, intr=intr, img_w=640, img_h=480)
+    big = np.zeros((480, 640, 3), dtype=np.uint8)
+    crop, box = roi_tracker.crop(big)
+    check("远距离手触发自适应正方形 ROI", box is not None and crop.shape[0] == crop.shape[1] < 480)
+    local_pts = pts - np.array([box[0], box[1]], dtype=np.float32)
+    remapped = DepthHandROI.remap_points(local_pts, box)
+    check("ROI 坐标反算误差为 0", float(np.max(np.abs(remapped - pts))) < 1e-4)
+
+    # 3) 3D 深度前指识别：食指沿 -Z 指向镜头（2D 几乎压成一点，但深度递减）
+    p3 = np.zeros((21, 3), dtype=np.float64)
+    p3[0] = [0.0, 0.08, 0.65]
+    # 掌心 4 个 MCP
+    p3[5] = [-0.03, 0.0, 0.65]
+    p3[9] = [0.0, 0.0, 0.65]
+    p3[13] = [0.03, 0.0, 0.65]
+    p3[17] = [0.06, 0.01, 0.65]
+    # 拇指蜷在掌心
+    p3[1] = [-0.04, 0.05, 0.65]; p3[2] = [-0.05, 0.03, 0.65]
+    p3[3] = [-0.03, 0.01, 0.64]; p3[4] = [-0.02, 0.005, 0.64]
+    # 食指沿 -Z 正对相机伸直（指尖比 MCP 近 8 cm）
+    p3[6] = [-0.03, -0.002, 0.62]
+    p3[7] = [-0.03, -0.004, 0.595]
+    p3[8] = [-0.03, -0.006, 0.57]
+    # 中指/无名指/小指蜷曲
+    for mcp, pip, dip, tip, x in ((9, 10, 11, 12, 0.0), (13, 14, 15, 16, 0.03), (17, 18, 19, 20, 0.06)):
+        p3[pip] = [x, -0.02, 0.63]
+        p3[dip] = [x, 0.01, 0.62]
+        p3[tip] = [x, 0.04, 0.64]
+    det = finger_detail(p3, cfg)
+    check("食指正对镜头靠 3D 深度判为伸直", bool(det["index"] and det["index"]["extended"]))
+
+    # 4) canned 高分覆盖泛化计指类（如 two_fingers → Victory）
+    pts_px = np.zeros((21, 2), dtype=np.float64)
+    # 构造仅食指+无名指伸直 → 几何落入 two_fingers，但 canned=Victory(0.85) 应覆盖
+    fake_detail = {
+        "thumb": {"straightness": 0.65, "curl": 85.0, "reach": None, "extended": False, "folded": True, "decisiveness": 0.7},
+        "index": {"straightness": 0.96, "curl": 15.0, "reach": 1.8, "extended": True, "folded": False, "decisiveness": 0.8},
+        "middle": {"straightness": 0.70, "curl": 80.0, "reach": 1.1, "extended": False, "folded": True, "decisiveness": 0.6},
+        "ring": {"straightness": 0.92, "curl": 25.0, "reach": 1.6, "extended": True, "folded": False, "decisiveness": 0.6},
+        "pinky": {"straightness": 0.60, "curl": 90.0, "reach": 1.0, "extended": False, "folded": True, "decisiveness": 0.8},
+    }
+    hp = classify_handpose(p3, pts_px, fake_detail, cfg, canned="Victory", canned_score=0.85)
+    check("canned 高分覆盖泛化 two_fingers → victory",
+          hp["pose"] == "victory" and hp["source"] == "canned")
+
+
+def test_pose_bg_robust(cfg):
+    """指缝采到背景深度时的语义手势鲁棒性（2D 交叉校验的核心收益）。"""
+    print("\n== 指缝背景污染下的手势判定 ==")
+    import copy
+    from tools.pose_diag import run
+
+    base = copy.deepcopy(cfg)
+    base["depth"]["temporal_window"] = 0
+    base["landmark_filter"]["enabled"] = False
+
+    cases = {"yeah": "victory", "fist": "fist", "index_up": "pointing", "ok": "ok"}
+    for cross in (False, True):
+        c = copy.deepcopy(base)
+        c["gesture3d"]["cross_2d"] = cross
+        wrong = []
+        for pose, want in cases.items():
+            got = str(run(pose, 0.12, c)["pose"])
+            if want not in got:
+                wrong.append((pose, got))
+        check(f"2D 交叉={'on' if cross else 'off'}：污染工况判错 {len(wrong)} 例 {wrong}",
+              not (cross and wrong))
+        if not cross:
+            check("关掉 2D 交叉时确实会错（证明该机制在起作用）", bool(wrong))
+
+    # 干净深度下不能因为引入 2D 判据而退化
+    c = copy.deepcopy(base)
+    c["gesture3d"]["cross_2d"] = True
+    for pose, want in cases.items():
+        check(f"干净深度 {pose} → {want}", want in str(run(pose, 0.0, c)["pose"]))
+
+
 def main():
     cfg = load_config(None)
     cfg["source"]["type"] = "synthetic"
@@ -625,6 +729,8 @@ def main():
     test_handpose(cfg)
     test_depth_stability(cfg)
     test_ik_refine(cfg)
+    test_pose_bg_robust(cfg)
+    test_depth_preproc_and_accuracy(cfg)
     test_gesture_heuristic()
     test_null_result(cfg)
     print()

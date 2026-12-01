@@ -50,6 +50,17 @@ VALID_STATUS = ("ok", "gesture_unknown", "insufficient_depth")
 VALID_GESTURES = ("1_finger", "2_finger", "3_finger", "4_finger", "5_finger", "unknown") \
     + tuple(p for p in POSE_CLASSES if p != "unknown")
 
+# 沿骨链向父关节收缩的映射（用于边缘深度修复：指尖沿指骨回退不会滑入指缝背景）
+_BONE_PARENT = {
+    0: 9,
+    1: 0, 2: 1, 3: 2, 4: 3,
+    5: 0, 6: 5, 7: 6, 8: 7,
+    9: 0, 10: 9, 11: 10, 12: 11,
+    13: 0, 14: 13, 15: 14, 16: 15,
+    17: 0, 18: 17, 19: 18, 20: 19,
+}
+_PALM_IDS = (0, 1, 5, 9, 13, 17)
+
 
 class TemporalSmoother:
     """关节角与腕部位置的 EMA 平滑（可选）。invalid 帧会重置对应通道。"""
@@ -156,40 +167,72 @@ class HandTeleopSolver:
         valid = np.isfinite(z)
         if not valid.any():
             return z, counts, used_uv, src, relaxed
-        ref_z = float(np.median(z[valid]))
+        # 优先用宽大的掌心点估计整手参考深度，避免细长手指混入背景拉偏 ref_z
+        palm_z = [float(z[i]) for i in _PALM_IDS if valid[i]]
+        ref_z = float(np.median(palm_z)) if len(palm_z) >= 3 else float(np.median(z[valid]))
         centroid = pts[valid].mean(axis=0)
         tol = float(dcfg.get("edge_repair_tol_m", 0.12))
         step = max(1, int(dcfg.get("repair_step_px", 2)))
         max_shift = max(step, int(dcfg.get("repair_max_shift_px", 8)))
         repair_radius = int(dcfg.get("repair_radius", 3))
+        zmin_fg = max(float(dcfg["z_min"]), ref_z - tol)
+        zmax_fg = min(float(dcfg["z_max"]), ref_z + tol)
 
         # 需要处理：完全 invalid 的；以及深度与整手中值明显不符的（边缘混入背景）
         targets = [k for k in range(21)
                    if (not valid[k]) or abs(float(z[k]) - ref_z) > tol]
 
         for k in targets:
-            d = centroid - pts[k]
-            nd = float(np.linalg.norm(d))
-            if nd < 1e-6:
-                continue
-            d = d / nd
             best = None
-            for s in range(step, max_shift + 1, step):
-                cand = pts[k] + s * d
+            # 1) 原位前景深度门控：剔除 5×5 邻域里的远景背景像素后再取中值
+            if zmin_fg < zmax_fg:
                 zk, cnt = sample_depth_median(
-                    depth_m, cand[0], cand[1],
+                    depth_m, pts[k][0], pts[k][1],
                     int(dcfg["patch_radius"]), int(dcfg["min_valid_pixels"]),
-                    float(dcfg["z_min"]), float(dcfg["z_max"]))
-                if zk is not None and abs(zk - ref_z) <= tol:
-                    best = (zk, cnt, cand, f"shift{s}")
-                    break
-            if best is None:      # 退回 7×7
-                zk, cnt = sample_depth_median(
-                    depth_m, pts[k][0], pts[k][1], repair_radius,
-                    int(dcfg["min_valid_pixels"]),
-                    float(dcfg["z_min"]), float(dcfg["z_max"]))
-                if zk is not None and abs(zk - ref_z) <= tol:
-                    best = (zk, cnt, pts[k].astype(np.float64), "r7")
+                    zmin_fg, zmax_fg)
+                if zk is not None:
+                    best = (zk, cnt, pts[k].astype(np.float64), "fg5x5")
+
+            # 2) 沿骨链向父关节平移（指尖沿指骨回退，避免滑进指缝背景）；失败再退回质心方向
+            if best is None:
+                dirs = []
+                parent = _BONE_PARENT.get(k)
+                if parent is not None:
+                    db = pts[parent] - pts[k]
+                    nb = float(np.linalg.norm(db))
+                    if nb >= 1e-6:
+                        dirs.append((db / nb, "bone"))
+                dc = centroid - pts[k]
+                nc = float(np.linalg.norm(dc))
+                if nc >= 1e-6:
+                    dirs.append((dc / nc, "shift"))
+
+                for d_vec, tag in dirs:
+                    for s in range(step, max_shift + 1, step):
+                        cand = pts[k] + s * d_vec
+                        zk, cnt = sample_depth_median(
+                            depth_m, cand[0], cand[1],
+                            int(dcfg["patch_radius"]), int(dcfg["min_valid_pixels"]),
+                            float(dcfg["z_min"]), float(dcfg["z_max"]))
+                        if zk is not None and abs(zk - ref_z) <= tol:
+                            best = (zk, cnt, cand, f"{tag}{s}")
+                            break
+                    if best is not None:
+                        break
+
+            # 3) 兜底 7×7（前景深度门控优先，其次全范围）
+            if best is None:
+                for zlo, zhi, tag in ((zmin_fg, zmax_fg, "fgr7"),
+                                      (float(dcfg["z_min"]), float(dcfg["z_max"]), "r7")):
+                    if zlo >= zhi:
+                        continue
+                    zk, cnt = sample_depth_median(
+                        depth_m, pts[k][0], pts[k][1], repair_radius,
+                        int(dcfg["min_valid_pixels"]), zlo, zhi)
+                    if zk is not None and abs(zk - ref_z) <= tol:
+                        best = (zk, cnt, pts[k].astype(np.float64), tag)
+                        break
+
             if best is not None:
                 z[k], counts[k], used_uv[k], src[k] = best
                 relaxed += 1
@@ -272,23 +315,31 @@ class HandTeleopSolver:
         return n
 
     # ------------------------------------------------------------------
-    def _stabilize_gesture(self, raw: str, quality_ok: bool = True) -> str:
-        """多数投票：连续窗口内同一类别过半才切换，避免逐帧抖动。
+    def _stabilize_gesture(self, raw: str, quality_ok: bool = True, conf: float = 0.5) -> str:
+        """置信度加权迟滞投票：高置信清晰切换 2 帧响应（更跟手），低置信/噪声仍需窗口多数。
         深度质量不足时冻结在上一稳定类别，不再投票（避免在坏帧上反复跳）。"""
         if not quality_ok:
             return self._gstable
         self._ghist.append(raw)
+        if (raw != "unknown" and conf >= 0.82 and len(self._ghist) >= 2
+                and self._ghist[-1] == raw and self._ghist[-2] == raw):
+            self._gstable = raw
+            return self._gstable
         need = min(len(self._ghist), max(2, self._gwin // 2 + 1))
         best, cnt = Counter(self._ghist).most_common(1)[0]
         if cnt >= need:
             self._gstable = best
         return self._gstable
 
-    def _stabilize_pose(self, raw: str, quality_ok: bool = True) -> str:
-        """语义手势同样做多数投票（窗口与 gesture 一致）。"""
+    def _stabilize_pose(self, raw: str, quality_ok: bool = True, conf: float = 0.5) -> str:
+        """语义手势同样做置信度加权迟滞投票。"""
         if not quality_ok:
             return self._pstable
         self._phist.append(raw)
+        if (raw != "unknown" and conf >= 0.82 and len(self._phist) >= 2
+                and self._phist[-1] == raw and self._phist[-2] == raw):
+            self._pstable = raw
+            return self._pstable
         need = min(len(self._phist), max(2, self._gwin // 2 + 1))
         best, cnt = Counter(self._phist).most_common(1)[0]
         if cnt >= need:
@@ -299,7 +350,8 @@ class HandTeleopSolver:
     def solve(self, depth_m: np.ndarray, landmarks_px: np.ndarray,
               intrinsics: Intrinsics, gesture: Optional[str] = None,
               canned: Optional[str] = None, canned_score: float = 0.0,
-              t: Optional[float] = None) -> TeleopResult:
+              t: Optional[float] = None,
+              world_3d: Optional[np.ndarray] = None) -> TeleopResult:
         t0 = time.perf_counter()
         if gesture is not None and gesture not in VALID_GESTURES:
             gesture = "unknown"
@@ -339,7 +391,14 @@ class HandTeleopSolver:
             p3, ik_n = self._ik.apply(p3, pts, intrinsics)
         angles = all_finger_angles(p3)
 
-        # ---- 手势：3D 指节几何（主）+ 官方 canned 分类器（辅） ----
+        # ---- 手势：无噪 3D 手骨架（world_3d，若提供）+ Gemini 2 深度工作区门控 + 官方 canned ----
+        # 注：遥操作输出的 wrist_pose / finger_angles 仍 100% 严格使用上面由 Gemini 2 硬件 D2C 深度反投影的 p3。
+        hp_cfg = self.cfg.get("handpose") or {}
+        _psrc = str(hp_cfg.get("pose_source")
+                    or ("world" if hp_cfg.get("use_world_landmarks") else "depth")).lower()
+        use_world = (world_3d is not None and _psrc == "world")
+        pose_p3 = (np.asarray(world_3d, dtype=np.float64).reshape(21, 3)
+                   if use_world else p3)
         g_conf = 1.0
         g_raw = gesture
         g_detail: dict = {}
@@ -348,20 +407,22 @@ class HandTeleopSolver:
                      "canned": canned, "canned_score": canned_score}
         pose_cls = "unknown"
         if gesture is None:
-            g_detail = finger_detail(p3, self.cfg)
-            legacy_raw, legacy_conf, _ = classify_from_points3d(p3, self.cfg, detail=g_detail)
+            g_detail = finger_detail(pose_p3, self.cfg, points_px=pts,
+                                     trust_z=not use_world)
+            legacy_raw, legacy_conf, _ = classify_from_points3d(pose_p3, self.cfg, detail=g_detail)
             if self._pose_on:
-                pose_info = classify_handpose(p3, pts, g_detail, self.cfg,
+                pose_info = classify_handpose(pose_p3, pts, g_detail, self.cfg,
                                               canned=canned, canned_score=canned_score)
-            pose_cls = self._stabilize_pose(pose_info["pose"], quality_ok)
+            raw_pconf = float(pose_info.get("confidence", 0.5))
+            pose_cls = self._stabilize_pose(pose_info["pose"], quality_ok, conf=raw_pconf)
             if pose_cls != "unknown" and legacy_raw != "unknown":
                 g_raw = legacy_raw      # 能映射到规范 {n}_finger 时仍输出规范类别（兼容老下游）
             elif pose_cls != "unknown":
                 g_raw = pose_cls        # 握拳/OK/捏合等规范外类别直接输出语义名
             else:
                 g_raw = "unknown"
-            gesture = self._stabilize_gesture(g_raw, quality_ok)
-            g_conf = float(pose_info["confidence"]) if pose_cls != "unknown" else float(legacy_conf)
+            g_conf = raw_pconf if pose_cls != "unknown" else float(legacy_conf)
+            gesture = self._stabilize_gesture(g_raw, quality_ok, conf=g_conf)
         else:
             self._ghist.clear()
             self._gstable = gesture
@@ -475,11 +536,12 @@ class HandTeleopSolver:
         return TeleopResult(payload=payload, diag=diag)
 
     def solve_frame(self, frame, landmarks: LandmarkResult, gesture: Optional[str] = None) -> TeleopResult:
-        """便捷入口：直接吃 CameraFrame + LandmarkResult（含官方 canned 结果）。"""
+        """便捷入口：直接吃 CameraFrame + LandmarkResult（含官方 canned 与 world_3d 结果）。"""
         return self.solve(frame.depth_m, landmarks.points_px, frame.intrinsics, gesture,
                           canned=getattr(landmarks, "canned", None),
                           canned_score=float(getattr(landmarks, "canned_score", 0.0) or 0.0),
-                          t=float(getattr(frame, "timestamp_s", 0.0) or 0.0))
+                          t=float(getattr(frame, "timestamp_s", 0.0) or 0.0),
+                          world_3d=getattr(landmarks, "world_3d", None))
 
     def null_result(self, gesture: str = "unknown") -> TeleopResult:
         """未检测到手 / 无法解算时的规范输出（全 null）。"""
