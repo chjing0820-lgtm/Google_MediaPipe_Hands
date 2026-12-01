@@ -19,6 +19,7 @@ import numpy as np
 
 from .camera import Gemini2Camera
 from .config import load_config
+from .depth_roi import DEFAULT_DEPTH_PREPROC, DepthHandROI, suppress_background
 from .detector import AsyncHandDetector, MediaPipeHandDetector
 from .gesture import create_classifier
 from .overlay import draw_overlay
@@ -38,6 +39,7 @@ class StepResult:
     result: TeleopResult
     annotated: np.ndarray
     fps: float
+    read_ts: float = 0.0       # 该帧从相机取到时的墙钟（用于端到端延迟显示）
 
 
 class TeleopPipeline:
@@ -55,6 +57,12 @@ class TeleopPipeline:
                              else MediaPipeHandDetector(self.cfg, base_dir=ROOT_DIR))
         self.classifier = create_classifier(self.cfg)
         self.solver = HandTeleopSolver(self.cfg)
+        self._dp = {**DEFAULT_DEPTH_PREPROC, **(self.cfg.get("depth_preproc") or {})}
+        self._roi = DepthHandROI(self.cfg)
+        self._hand_z: Optional[float] = None
+        self._last_lm_seq: int = -1
+        self._last_result: Optional[TeleopResult] = None
+        self._last_conf: float = 0.0
         self._t_prev = time.time()
         self._fps = 0.0
         self._fps_skip = 6          # 前几帧含启动/预热，不计入 fps 平滑
@@ -73,8 +81,9 @@ class TeleopPipeline:
             self.detector.close()
 
     # ------------------------------------------------------------------
-    def step(self) -> Optional[StepResult]:
+    def step(self, draw: bool = True) -> Optional[StepResult]:
         out = self.source.read()
+        t_read = time.time()
         if out is None:
             return None
         if isinstance(out, tuple):
@@ -83,12 +92,45 @@ class TeleopPipeline:
             frame, landmarks = out, None
 
         lm_age = 0.0
+        lm_seq = -1
+        solve_depth = frame.depth_m
+        solve_intr = frame.intrinsics
+        solve_ts = frame.timestamp_s
+        fg_max_z = float(self.cfg["depth"]["z_max"])
+        roi_box = None
+
         if self.detector is not None:
+            # 深度前置利用：背景软抑制 + 可选深度自适应 ROI（保护手指轮廓，屏蔽远景干扰）
+            det_img = frame.color_bgr
+            if bool(self._dp.get("background_suppress", True)) and frame.depth_m is not None:
+                det_img, fg_max_z = suppress_background(
+                    det_img, frame.depth_m,
+                    z_min=float(self.cfg["depth"]["z_min"]),
+                    z_max=float(self.cfg["depth"]["z_max"]),
+                    hand_z=self._hand_z,
+                    fg_margin_m=float(self._dp.get("fg_margin_m", 0.28)),
+                    dilate_px=int(self._dp.get("fg_dilate_px", 15)),
+                    bg_blend=float(self._dp.get("bg_blend", 0.80)),
+                )
+            det_img, roi_box = self._roi.crop(det_img)
+
             if self.use_async:
-                self.detector.submit(frame.color_bgr, frame.timestamp_s)
-                landmarks, lm_age, _ = self.detector.latest()
+                meta = (frame.depth_m, frame.intrinsics, frame.timestamp_s)
+                self.detector.submit(det_img, frame.timestamp_s, meta=meta, roi=roi_box)
+                landmarks, lm_age, lm_seq, matched = self.detector.latest_with_meta()
+                if matched is not None:
+                    solve_depth, solve_intr, solve_ts = matched
             else:
-                landmarks = self.detector.detect(frame.color_bgr, frame.timestamp_s)
+                landmarks = self.detector.detect(det_img, frame.timestamp_s)
+                if landmarks is not None and roi_box is not None:
+                    landmarks = LandmarkResult(
+                        points_px=DepthHandROI.remap_points(landmarks.points_px, roi_box),
+                        handedness=landmarks.handedness,
+                        score=landmarks.score,
+                        canned=landmarks.canned,
+                        canned_score=landmarks.canned_score,
+                        world_3d=landmarks.world_3d,
+                    )
 
         gcfg = self.cfg["gesture"]
         gmode = gcfg.get("mode", "auto")
@@ -103,18 +145,51 @@ class TeleopPipeline:
             # 3D 几何判定放在解算器里做（需要先反投影），这里传 None
             gesture, conf = None, 0.0
 
+        # 异步推理尚未产出新关键点时，复用上次解算结果，避免用重复坐标污染一欧元滤波与投票窗口
+        reuse_cached = (
+            self.use_async
+            and landmarks is not None
+            and lm_seq == self._last_lm_seq
+            and self._last_result is not None
+            and gmode != "manual"
+        )
         if landmarks is None:
             result = self.solver.null_result(gesture or "unknown")
+            self._last_result = None
+            self._last_lm_seq = -1
+            self._hand_z = None
+            self._roi.update(None, None, frame.intrinsics, frame.color_bgr.shape[1], frame.color_bgr.shape[0])
+        elif reuse_cached:
+            result = self._last_result
+            conf = self._last_conf
         else:
-            result = self.solver.solve(frame.depth_m, landmarks.points_px,
-                                       frame.intrinsics, gesture,
-                                       canned=getattr(landmarks, "canned", ""),
-                                       canned_score=float(getattr(landmarks, "canned_score", 0.0) or 0.0))
-        if result.diag.get("gesture_conf") is not None and gesture is None:
-            conf = float(result.diag["gesture_conf"])
+            result = self.solver.solve(
+                solve_depth, landmarks.points_px,
+                solve_intr, gesture,
+                canned=getattr(landmarks, "canned", ""),
+                canned_score=float(getattr(landmarks, "canned_score", 0.0) or 0.0),
+                t=solve_ts,
+                world_3d=getattr(landmarks, "world_3d", None),
+            )
+            self._last_lm_seq = lm_seq
+            self._last_result = result
+            if result.diag.get("gesture_conf") is not None and gesture is None:
+                conf = float(result.diag["gesture_conf"])
+            self._last_conf = conf
+            # 更新跟踪到的手部深度与 ROI 框（优先用全手有效点深度中值）
+            zs = [p["z"] for p in (result.diag.get("points") or []) if p.get("z") is not None]
+            self._hand_z = float(np.median(zs)) if zs else None
+            self._roi.update(landmarks.points_px, self._hand_z, solve_intr,
+                             frame.color_bgr.shape[1], frame.color_bgr.shape[0])
+
         if self.use_async:
             result.diag["landmark_age_ms"] = round(float(lm_age), 1)
-        annotated = draw_overlay(frame.color_bgr, landmarks, result.payload, result.diag, self._fps)
+        result.diag["fg_max_z"] = round(float(fg_max_z), 3)
+        if roi_box is not None:
+            result.diag["roi"] = list(roi_box)
+
+        annotated = (draw_overlay(frame.color_bgr, landmarks, result.payload, result.diag, self._fps)
+                     if draw else frame.color_bgr)
 
         now = time.time()
         dt = now - self._t_prev
@@ -126,4 +201,4 @@ class TeleopPipeline:
             self._fps = inst if self._fps <= 0 else 0.9 * self._fps + 0.1 * inst
         return StepResult(frame=frame, landmarks=landmarks, gesture=result.payload["gesture"],
                           gesture_conf=conf, result=result, annotated=annotated,
-                          fps=self._fps)
+                          fps=self._fps, read_ts=t_read)

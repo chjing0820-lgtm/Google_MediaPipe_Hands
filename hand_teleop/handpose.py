@@ -39,12 +39,14 @@ from .kinematics import FINGER_ORDER
 
 DEFAULT_HANDPOSE = {
     "enabled": True,
-    # 拇指尖到食指尖距离 / 手部尺度：OK、捏合的判据
-    "pinch_ratio": 0.55,
+    # 拇指尖到食指尖距离 / 手部尺度：OK、捏合的判据（3D 骨架含 Z 偏置，0.68 更贴合真实捏合）
+    "pinch_ratio": 0.68,
     # 握拳：食指/中指/无名指/小指的中位弯曲角 ≥ 该值（单指一两个落点误差不影响中位数）
     "fist_curl_deg": 100.0,
     # 但只要有某根手指"明确伸直"（直线度 ≥ 该值），就不算握拳（避免吞掉单指手势）
     "fist_strong_straightness": 0.95,
+    # 竖大拇指/拇指向下：四指蜷着时，拇指外展度 ≥ 该值就不判握拳（拇指的"伸"不靠直线度，靠外展）
+    "fist_thumb_sep_min": 0.65,
     # 捏合时食指指尖必须离自己 MCP 有一段距离（蜷回掌心的握拳/单指不算）
     "pinch_index_out_min": 0.45,
     # 且食指直线度不能太高（≈1 说明食指是伸直的，属于"指人"而不是捏合）
@@ -168,8 +170,16 @@ def pinch_ratio(points3d: np.ndarray) -> Optional[float]:
     return None if g is None else g["ratio"]
 
 
-def _tip_is_up(pts_px: np.ndarray, tip: int, base: int, margin: float) -> Tuple[bool, float]:
-    """指尖是否在指节上方（图像 v 越小越靠上）。返回 (是否朝上, 归一化把握度)。"""
+def _tip_is_up(pts_px: np.ndarray, tip: int, base: int, margin: float,
+               points3d: Optional[np.ndarray] = None, scale: Optional[float] = None) -> Tuple[bool, float]:
+    """指尖是否在指节上方（优先用 3D 尺度无关高度差，回退到图像像素差）。返回 (是否朝上, 归一化把握度)。"""
+    if (points3d is not None and scale is not None and scale > 1e-6
+            and _finite(points3d[tip]) and _finite(points3d[base])):
+        # 相机坐标系 Y 向下：base.y - tip.y > 0 表示指尖朝上
+        dy_rel = float(points3d[base][1] - points3d[tip][1]) / float(scale)
+        if abs(dy_rel) < 0.12:
+            return True, 0.0
+        return dy_rel > 0, float(min(1.0, abs(dy_rel) / 0.45))
     dv = float(pts_px[base][1]) - float(pts_px[tip][1])
     if abs(dv) < margin:
         return True, 0.0
@@ -235,11 +245,20 @@ def classify_handpose(points3d: np.ndarray, points_px: np.ndarray, detail: dict,
                  and index_straight <= float(hp["pinch_index_straightness_max"])
                  and geo is not None and geo["index_out"] >= float(hp["pinch_index_out_min"]))
 
+    thumb_abducted = bool(
+        detail.get("thumb") and detail["thumb"]["extended"]
+        and detail["thumb"].get("thumb_sep") is not None
+        and float(detail["thumb"]["thumb_sep"]) >= float(hp["fist_thumb_sep_min"])
+    )
+    # 只伸拇指（其余四指蜷）= 竖大拇指/拇指向下：不能被握拳分支先截走
+    thumb_only = (len(ext) == 1 and ext[0] == "thumb")
+
     if len(ext) == 0 and len(fold) >= 4:
         pose, reason = "fist", "no finger extended"
         conf = max(base_conf, 0.75)
     elif (len(curls4) >= 4 and median_curl >= float(hp["fist_curl_deg"])
-            and not strong_ext and len(ext) <= 2):
+            and not strong_ext and len(ext) <= 2
+            and not thumb_only and not thumb_abducted):
         pose, reason = "fist", "median curl %.0f deg, no strongly extended finger" % median_curl
         conf = max(base_conf, 0.75)
 
@@ -256,13 +275,16 @@ def classify_handpose(points3d: np.ndarray, points_px: np.ndarray, detail: dict,
     # ---- 单指 ----
     elif len(ext) == 1:
         only = ext[0]
+        sc = None if geo is None else geo.get("scale")
         if only == "thumb":
-            up, g = _tip_is_up(pts_px, _T_TIP, _T_MCP, float(hp["orientation_margin_px"]))
+            up, g = _tip_is_up(pts_px, _T_TIP, _T_MCP, float(hp["orientation_margin_px"]),
+                               points3d=points3d, scale=sc)
             pose = "thumbs_up" if up else "thumbs_down"
             reason = "thumb only, tip %s" % ("up" if up else "down")
             conf = 0.6 * base_conf + 0.4 * g
         elif only == "index":
-            up, g = _tip_is_up(pts_px, _I_TIP, _I_MCP, float(hp["orientation_margin_px"]))
+            up, g = _tip_is_up(pts_px, _I_TIP, _I_MCP, float(hp["orientation_margin_px"]),
+                               points3d=points3d, scale=sc)
             pose = "pointing_up" if up else "pointing_down"
             reason = "index only, tip %s" % ("up" if up else "down")
             conf = 0.6 * base_conf + 0.4 * g
@@ -307,8 +329,17 @@ def classify_handpose(points3d: np.ndarray, points_px: np.ndarray, detail: dict,
     return _fuse_canned(out, hp)
 
 
+_GENERIC_POSES = frozenset(("unknown", "two_fingers", "three_fingers", "four_fingers"))
+
+
 def _fuse_canned(out: dict, hp: dict) -> dict:
-    """与官方 canned 分类器融合；不一致时以 3D 几何为准（深度信息更可靠）。"""
+    """
+    与官方 canned 分类器融合：
+    - 两者一致 → source=fused，置信度 +0.10；
+    - 几何判不出、置信度低、或只落入泛化计指类（two/three/four_fingers）而官方分类器高分
+      (≥ canned_strong_score) → 采纳官方语义类；
+    - 几何给出了明确专有类（ok/pinch/gun/rock/shaka 等）→ 以 3D 几何为准。
+    """
     if not bool(hp.get("canned_enabled", True)):
         return out
     canned = out.get("canned")
@@ -318,6 +349,7 @@ def _fuse_canned(out: dict, hp: dict) -> dict:
     if mapped is None:
         return out
     score = float(out.get("canned_score") or 0.0)
+    strong_score = float(hp.get("canned_strong_score", 0.70))
 
     if out["pose"] == mapped:
         out["confidence"] = float(min(1.0, max(out["confidence"], score) + 0.10))
@@ -328,6 +360,11 @@ def _fuse_canned(out: dict, hp: dict) -> dict:
         out["confidence"] = float(np.clip(score, 0.15, 1.0))
         out["source"] = "canned"
         out["reason"] = f"canned={canned}({score:.2f}) override"
+    elif out["pose"] in _GENERIC_POSES and score >= strong_score:
+        out["pose"] = mapped
+        out["confidence"] = float(np.clip(score, 0.15, 1.0))
+        out["source"] = "canned"
+        out["reason"] = f"canned={canned}({score:.2f}) over generic {out['pose']}"
     return out
 
 

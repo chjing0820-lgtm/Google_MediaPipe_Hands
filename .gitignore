@@ -19,3 +19,8 @@ Log/*.log.txt
 *.tmp
 *.bak
 tools/_probe_*.py
+
+# 运行期截图与临时输出（可能含个人影像，不入库）
+Log/*.png
+Log/*.txt
+Log/*.jsonl

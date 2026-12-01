@@ -50,8 +50,12 @@ class Worker(threading.Thread):
         self.source = source
         self.lock = threading.Lock()
         self.latest = None
+        self.latest_rgb = None
+        self.latest_rgb_size = (0, 0)
         self.error = ""
         self.info = {}
+        self.depth_view = False
+        self.target_size = (640, 480)
         # 注意：不能叫 _stop —— threading.Thread 自己有一个 _stop() 内部方法，
         # 同名会被这个 Event 覆盖，join() 时抛 TypeError: 'Event' object is not callable
         self._stop_evt = threading.Event()
@@ -67,6 +71,8 @@ class Worker(threading.Thread):
     def run(self):
         cfg = json.loads(json.dumps(self.cfg))
         cfg["source"]["type"] = self.source
+        z_min = float(cfg["depth"]["z_min"])
+        z_max = float(cfg["depth"]["z_max"])
         try:
             self.pipeline = TeleopPipeline(cfg)
             self.info = self.pipeline.start()
@@ -79,10 +85,21 @@ class Worker(threading.Thread):
                     base = self._snap_q.get_nowait()
                 except queue.Empty:
                     base = None
-                step = self.pipeline.step()
+                show_depth = self.depth_view
+                # 仅在需要彩色叠加或保存快照时绘制 overlay，避免无用开销
+                step = self.pipeline.step(draw=(not show_depth) or bool(base))
                 if step is not None:
+                    # 将颜色转换与缩放放到后台线程（OpenCV C++ 释放 GIL），减轻 Tk 主线程负担
+                    src_img = (draw_depth_preview(step.frame.depth_m, z_min, z_max)
+                               if show_depth else step.annotated)
+                    tw, th = self.target_size
+                    if tw >= 2 and th >= 2 and (src_img.shape[1] != tw or src_img.shape[0] != th):
+                        src_img = cv2.resize(src_img, (tw, th), interpolation=cv2.INTER_LINEAR)
+                    rgb = cv2.cvtColor(src_img, cv2.COLOR_BGR2RGB)
                     with self.lock:
                         self.latest = step
+                        self.latest_rgb = rgb
+                        self.latest_rgb_size = (rgb.shape[1], rgb.shape[0])
                     if base:
                         self._save_snapshot(step, base)
                 elif base:
@@ -133,6 +150,8 @@ class App:
         self._info_text = tk.StringVar(value="")
         self._last_seq = -1
         self._ui_tick = 0
+        self._last_tree_vals: dict = {}
+        self._last_json_str: str = ""
         self._build_ui()
         self.root.after(self._poll_ms, self._poll)
 
@@ -256,13 +275,15 @@ class App:
             else:
                 if w.info and not self._info_text.get():
                     self._update_info(w)
+                w.depth_view = bool(self._depth_view.get())
                 with w.lock:
                     step = w.latest
+                    rgb = w.latest_rgb
                 if step is not None:
                     seq = step.frame.seq
                     if seq != self._last_seq:
                         self._last_seq = seq
-                        self._update_step(step)
+                        self._update_step(step, rgb)
         self.root.after(self._poll_ms, self._poll)
 
     def _update_info(self, w: Worker):
@@ -280,7 +301,7 @@ class App:
             parts.append(f"intr: {w.pipeline.source.intrinsics}")
         self._info_text.set("\n".join(parts))
 
-    def _update_step(self, step):
+    def _update_step(self, step, pre_rgb=None):
         payload = step.result.payload
         self._ui_tick += 1
         if step.frame.intrinsics is not None and step.frame.seq % 30 == 0:
@@ -298,44 +319,62 @@ class App:
             f" · src={hp.get('source', '-')}")
         single = (step.result.diag or {}).get("single_finger")
         extra = f" | single={single}" if single else ""
+        read_ts = float(getattr(step, "read_ts", 0.0) or 0.0)
+        lat_ms = (time.time() - read_ts) * 1000.0 if read_ts else 0.0
         self._status_text.set(
             f"{payload['status']} | pose={pose_cls}"
             f"({float(hp.get('confidence', 0.0)):.2f}) | gesture={payload['gesture']}"
             f"({step.gesture_conf:.2f}){extra} | valid={payload['valid_landmark_count']}/21"
-            f" | fps={step.fps:.1f}" + (f" | SCHEMA:{errs}" if errs else ""))
+            f" | fps={step.fps:.1f} | lat={lat_ms:.0f}ms" + (f" | SCHEMA:{errs}" if errs else ""))
 
-        fa = payload["finger_angles"]
-        for name in FINGERS:
-            a = fa.get(name)
-            vals = (name, "-", "-", "-")
-            if a:
-                vals = (name, *[("%.1f" % a[j]) if a.get(j) is not None else "-"
-                                for j in ("mcp", "pip", "dip")])
-            self.tree.item(name, values=vals)
+        if self._ui_tick % 2 == 1:          # 关节角表 ~15 Hz 且仅值变化时刷新，避免 Tk 重绘抖动
+            fa = payload["finger_angles"]
+            for name in FINGERS:
+                a = fa.get(name)
+                vals = (name, "-", "-", "-")
+                if a:
+                    vals = (name, *[("%.1f" % a[j]) if a.get(j) is not None else "-"
+                                    for j in ("mcp", "pip", "dip")])
+                if self._last_tree_vals.get(name) != vals:
+                    self._last_tree_vals[name] = vals
+                    self.tree.item(name, values=vals)
 
-        if self._ui_tick % 3 == 1:          # JSON 面板降到 10 Hz，省下主线程时间
-            self.json_text.delete("1.0", tk.END)
-            self.json_text.insert("1.0", json.dumps(payload, ensure_ascii=False, indent=2))
-        self._refresh_view(step)
+        if self._ui_tick % 6 == 1:          # JSON 面板降到 ~5 Hz 且仅内容变化时更新
+            js = json.dumps(payload, ensure_ascii=False, indent=2)
+            if js != self._last_json_str:
+                self._last_json_str = js
+                self.json_text.delete("1.0", tk.END)
+                self.json_text.insert("1.0", js)
+        self._refresh_view(step, pre_rgb)
 
-    def _refresh_view(self, step=None):
+    def _refresh_view(self, step=None, pre_rgb=None):
         if step is None:
             return
-        if self._depth_view.get():
-            img = draw_depth_preview(step.frame.depth_m, self.cfg["depth"]["z_min"],
-                                     self.cfg["depth"]["z_max"])
-        else:
-            img = step.annotated
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
         cw = max(self.canvas.winfo_width(), 320)
         ch = max(self.canvas.winfo_height(), 240)
-        # 预览按画布等比缩放，但限制最大边长：Tk 的 PhotoImage 是纯 Python 侧拷贝，
-        # 画布越大主线程越慢，会反过来抢 worker 的 GIL（表现为整体掉帧）。
-        scale = min(cw / rgb.shape[1], ch / rgb.shape[0], self._preview_max / max(rgb.shape[:2]))
-        tw = max(2, int(rgb.shape[1] * scale))
-        th = max(2, int(rgb.shape[0] * scale))
-        rgb = cv2.resize(rgb, (tw, th), interpolation=cv2.INTER_LINEAR)
-        self._img_ref = ImageTk.PhotoImage(Image.fromarray(rgb))
+        src_h, src_w = step.frame.color_bgr.shape[:2]
+        scale = min(cw / src_w, ch / src_h, self._preview_max / max(src_w, src_h))
+        tw = max(2, int(src_w * scale))
+        th = max(2, int(src_h * scale))
+        if self.worker is not None:
+            self.worker.target_size = (tw, th)
+
+        if pre_rgb is not None and pre_rgb.shape[1] == tw and pre_rgb.shape[0] == th:
+            rgb = pre_rgb
+        else:
+            if self._depth_view.get():
+                img = draw_depth_preview(step.frame.depth_m, self.cfg["depth"]["z_min"],
+                                         self.cfg["depth"]["z_max"])
+            else:
+                img = step.annotated
+            rgb = cv2.resize(img, (tw, th), interpolation=cv2.INTER_LINEAR)
+            rgb = cv2.cvtColor(rgb, cv2.COLOR_BGR2RGB)
+
+        im = Image.fromarray(rgb)
+        if self._img_ref is None:
+            self._img_ref = ImageTk.PhotoImage(im)
+        else:
+            self._img_ref.paste(im)      # 复用同一个 PhotoImage，省掉每帧重建 Tcl 图像对象
         ox = (cw - tw) // 2
         oy = (ch - th) // 2
         if self._canvas_item_id is None:

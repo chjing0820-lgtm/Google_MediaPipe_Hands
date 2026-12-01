@@ -47,11 +47,14 @@ def classify_image(det, cfg, path):
         return {"path": path, "img": img, "pose": "unknown", "conf": 0.0,
                 "label": pose_label("unknown"), "canned": "", "landmark": None}
     pts = lm.points_px.astype(np.float64)
-    # 平面深度 0.6 m + 与图像尺寸匹配的虚拟内参
-    fx, fy = 600.0 * w / 640.0, 600.0 * h / 480.0
-    p3 = np.stack([(pts[:, 0] - w / 2.0) * 0.6 / fx,
-                   (pts[:, 1] - h / 2.0) * 0.6 / fy,
-                   np.full(21, 0.6)], axis=1)
+    if lm.world_3d is not None:
+        p3 = lm.world_3d
+    else:
+        # 平面深度 0.6 m + 与图像尺寸匹配的虚拟内参
+        fx, fy = 600.0 * w / 640.0, 600.0 * h / 480.0
+        p3 = np.stack([(pts[:, 0] - w / 2.0) * 0.6 / fx,
+                       (pts[:, 1] - h / 2.0) * 0.6 / fy,
+                       np.full(21, 0.6)], axis=1)
     detail = finger_detail(p3, cfg)
     res = classify_handpose(p3, pts, detail, cfg,
                             canned=lm.canned or "", canned_score=lm.canned_score)
@@ -85,18 +88,18 @@ def main() -> int:
 
     cfg = load_config(args.config)
     files = args.images or SAMPLES
-    det = MediaPipeHandDetector(cfg, base_dir=ROOT)
     items = []
     for rel in files:
         path = rel if os.path.isabs(rel) else os.path.join(ROOT, rel)
+        det = MediaPipeHandDetector(cfg, base_dir=ROOT)
         item = classify_image(det, cfg, path)
+        det.close()
         if item is None:
             print(f"[WARN] 读不到 {path}")
             continue
         print(f"{os.path.basename(path):<22} pose={item['pose']:<14} conf={item['conf']:.2f} "
               f"canned={item['canned']}")
         items.append(item)
-    det.close()
     if not items:
         return 1
 

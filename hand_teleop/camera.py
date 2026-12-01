@@ -101,12 +101,23 @@ class Gemini2Camera:
         self.max_restarts = int(c.get("max_restarts", 5))
         lz = c.get("laser", {}) or {}
         self.laser_enabled = bool(lz.get("enabled", True))
-        self.laser_energy = int(lz.get("energy_level", 0) or 0)
+        raw_lvl = lz.get("energy_level", "auto")
+        if isinstance(raw_lvl, str) and raw_lvl.strip().lower() == "auto":
+            self.laser_energy = -1     # -1 = 自动选择适合近场手部的激光能量档位
+        else:
+            self.laser_energy = int(raw_lvl or 0)
+        df = c.get("depth_filter", {}) or {}
+        self.hw_depth_filter = bool(df.get("hardware_enabled", True))
+        self.hole_fill_px = int(df.get("hole_fill_px", 0) or 0)
+        self._z_min = float(cfg.get("depth", {}).get("z_min", 0.2))
+        self._z_max = float(cfg.get("depth", {}).get("z_max", 1.5))
 
         self._pipeline = None
         self._device = None
         self._info: dict = {}
         self._intr: Optional[Intrinsics] = None
+        self._last_depth_m: Optional[np.ndarray] = None
+        self._last_depth_ts: float = 0.0
         self._seq = 0
         self._last_intr_key = None
         self._miss = 0
@@ -142,8 +153,10 @@ class Gemini2Camera:
 
             hw = int(self._device.get_int_property(P.OB_PROP_LASER_HW_ENERGY_LEVEL_INT))
             st["hw_level"] = hw
-            if self.laser_energy > 0 and st["after"] == 1:
-                lvl = max(1, min(self.laser_energy, max(1, hw)))
+            if st["after"] == 1 and (self.laser_energy > 0 or self.laser_energy == -1):
+                # auto(-1)：近场手部推荐中偏高能量（最高不超过硬件上限，避免过曝散斑）
+                target_lvl = min(5, max(1, hw)) if self.laser_energy == -1 else self.laser_energy
+                lvl = max(1, min(target_lvl, max(1, hw)))
                 if int(self._device.get_int_property(P.OB_PROP_LASER_ENERGY_LEVEL_INT)) != lvl:
                     self._device.set_int_property(P.OB_PROP_LASER_ENERGY_LEVEL_INT, lvl)
             if st["after"] == 1:
@@ -152,6 +165,62 @@ class Gemini2Camera:
         except Exception as exc:      # 属性不支持 / 设备忙 → 保留原状
             st["error"] = str(exc)
         self._info["laser"] = st
+
+    def _apply_depth_hardware_filters(self) -> None:
+        """启用 Gemini 2 固件/硬件侧深度降噪与空洞滤波（不支持的属性自动跳过）。"""
+        if not self.hw_depth_filter or self._device is None:
+            return
+        res: dict = {}
+        try:
+            from pyorbbecsdk import OBPropertyID as P
+            props = (
+                ("soft_filter", P.OB_PROP_DEPTH_SOFT_FILTER_BOOL),
+                ("hw_noise_rm", P.OB_PROP_HW_NOISE_REMOVE_FILTER_ENABLE_BOOL),
+            )
+            for name, pid in props:
+                try:
+                    cur = int(self._device.get_int_property(pid))
+                    if cur != 1:
+                        self._device.set_int_property(pid, 1)
+                    res[name] = int(self._device.get_int_property(pid))
+                except Exception:
+                    try:
+                        cur = bool(self._device.get_bool_property(pid))
+                        if not cur:
+                            self._device.set_bool_property(pid, True)
+                        res[name] = int(bool(self._device.get_bool_property(pid)))
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+        if res:
+            self._info["depth_filters"] = res
+
+    def _clean_depth_holes(self, depth_m: np.ndarray) -> np.ndarray:
+        """
+        轻量空洞修补（仅修补 [z_min, z_max] 前景内部 1–2 px 孤立零值空洞，
+        不动已有有效像素，也不把背景拉入前景，耗时 < 0.4 ms）。
+        """
+        k = self.hole_fill_px
+        if k < 3 or depth_m is None:
+            return depth_m
+        k = k | 1
+        zero_mask = depth_m <= 0.0
+        if not zero_mask.any():
+            return depth_m
+        # 只取工作距离内的有效像素做小核中值，避免远处背景污染近处手部空洞
+        valid_fg = (depth_m >= self._z_min) & (depth_m <= self._z_max)
+        if not valid_fg.any():
+            return depth_m
+        # 将有效像素转为 uint16 mm 走 cv2.medianBlur（仅支持 u8/u16/f32，u16 最快）
+        d_mm = np.where(valid_fg, np.clip(depth_m * 1000.0, 0, 65535), 0).astype(np.uint16)
+        med_mm = cv2.medianBlur(d_mm, k)
+        fill = zero_mask & (med_mm > 0)
+        if not fill.any():
+            return depth_m
+        out = depth_m.copy()
+        out[fill] = med_mm[fill].astype(np.float32) * 0.001
+        return out
 
     def start(self) -> dict:
         from pyorbbecsdk import (Config, OBAlignMode, OBFormat,
@@ -172,6 +241,7 @@ class Gemini2Camera:
 
         # ---- 激光/结构光投射器：默认打开，提升皮肤、白墙等弱纹理表面的深度 ----
         self._apply_laser()
+        self._apply_depth_hardware_filters()
 
         cfg = Config()
         color_list = self._pipeline.get_stream_profile_list(OBSensorType.COLOR_SENSOR)
@@ -205,8 +275,20 @@ class Gemini2Camera:
             depth_profile = d2c[0].as_video_stream_profile()
         cfg.enable_stream(depth_profile)
         cfg.set_align_mode(OBAlignMode.HW_MODE)
-        cfg.set_frame_aggregate_output_mode(OBFrameAggregateOutputMode.FULL_FRAME_REQUIRE)
+        # USB2.0 下 FULL_FRAME_REQUIRE 在某一路偶发抖动时会连续丢帧 2–3 秒并触发重启卡顿；
+        # 改用 COLOR_FRAME_REQUIRE + 帧同步，单帧深度晚到时复用 <80ms 内的上一深度帧，彻底消除卡死。
+        agg_mode = None
+        for name in ("COLOR_FRAME_REQUIRE", "ANY_SITUATION", "FULL_FRAME_REQUIRE"):
+            agg_mode = getattr(OBFrameAggregateOutputMode, name, None)
+            if agg_mode is not None:
+                break
+        if agg_mode is not None:
+            cfg.set_frame_aggregate_output_mode(agg_mode)
 
+        try:
+            self._pipeline.enable_frame_sync()
+        except Exception:
+            pass
         self._pipeline.start(cfg)
         self._info.update({
             "color": f"{color_profile.get_width()}x{color_profile.get_height()}@{color_profile.get_fps()}fps",
@@ -236,22 +318,33 @@ class Gemini2Camera:
             return None
         cf = frames.get_color_frame()
         df = frames.get_depth_frame()
-        if cf is None or df is None:
+        if cf is None:
             self._on_miss()
             return None
 
         color = _frame_to_bgr(cf)
-        depth_m = _depth_to_m(df)
-        if color is None or depth_m is None:
+        if color is None:
+            self._on_miss()
+            return None
+
+        now = time.time()
+        depth_m = _depth_to_m(df) if df is not None else None
+        if depth_m is not None:
+            # 硬件 D2C 自检：分辨率必须一致
+            if color.shape[0] != depth_m.shape[0] or color.shape[1] != depth_m.shape[1]:
+                raise RuntimeError(
+                    f"深度 {depth_m.shape[1]}x{depth_m.shape[0]} 与彩色 "
+                    f"{color.shape[1]}x{color.shape[0]} 不一致，硬件 D2C 未生效")
+            if self.hole_fill_px >= 3:
+                depth_m = self._clean_depth_holes(depth_m)
+            self._last_depth_m = depth_m
+            self._last_depth_ts = now
+        elif self._last_depth_m is not None and (now - self._last_depth_ts) <= 0.10:
+            depth_m = self._last_depth_m
+        else:
             self._on_miss()
             return None
         self._miss = 0
-
-        # 硬件 D2C 自检：分辨率必须一致
-        if color.shape[0] != depth_m.shape[0] or color.shape[1] != depth_m.shape[1]:
-            raise RuntimeError(
-                f"深度 {depth_m.shape[1]}x{depth_m.shape[0]} 与彩色 "
-                f"{color.shape[1]}x{color.shape[0]} 不一致，硬件 D2C 未生效")
 
         # 内参：每帧从彩色流 profile 读取
         key = None

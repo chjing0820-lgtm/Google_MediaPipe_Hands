@@ -63,7 +63,9 @@ def main() -> int:
             if app.worker is not None and app.worker.error:
                 return
             time.sleep(0.05)
-            if time.time() - t0 > 30:
+            if time.time() - t0 > 6:
+                print(f"[hook] 未拿到 pipeline；worker.error={getattr(app.worker, 'error', '') if app.worker else 'no worker'}",
+                      file=sys.stderr)
                 return
         pipe = app.worker.pipeline
         orig = pipe.step
@@ -82,11 +84,13 @@ def main() -> int:
 
     def tick():
         samples["poll_gap_ms"].append(time.perf_counter())
+        root.after(50, tick)
 
     def stop():
         root.destroy()
 
     root.after(300, app.start)
+    root.after(500, tick)
     root.after(int(args.seconds * 1000), stop)
     root.mainloop()
 
@@ -104,6 +108,10 @@ def main() -> int:
     print("[pipeline.step]", stat("step_ms"))
     print("[_update_step ]", stat("json_ms"))
     print("[_refresh_view]", stat("render_ms"))
+    w = app.worker
+    if w is not None:
+        print(f"[worker] error={w.error!r} info={w.info.get('color') if isinstance(w.info, dict) else w.info}",
+              file=sys.stderr)
     return 0
 
 

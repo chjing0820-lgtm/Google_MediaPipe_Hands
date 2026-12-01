@@ -75,7 +75,7 @@ def main() -> int:
         while True:
             if args.frames and n >= args.frames:
                 break
-            step = pipe.step()
+            step = pipe.step(draw=args.show)
             if step is None:
                 continue
             n += 1

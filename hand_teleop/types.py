@@ -63,9 +63,12 @@ class LandmarkResult:
     score: float = 0.0
     canned: str = ""              # MediaPipe 官方 canned 手势类别（None/Unknown/Closed_Fist…）
     canned_score: float = 0.0     # 该 canned 类别的置信度
+    world_3d: Optional[np.ndarray] = None  # (21, 3) float64，仅用于无噪手势分类，不参与遥操作 3D 反投影
 
     def __post_init__(self):
         self.points_px = np.asarray(self.points_px, dtype=np.float32).reshape(NUM_LANDMARKS, 2)
+        if self.world_3d is not None:
+            self.world_3d = np.asarray(self.world_3d, dtype=np.float64).reshape(NUM_LANDMARKS, 3)
 
 
 @dataclass

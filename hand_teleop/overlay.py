@@ -39,7 +39,8 @@ def draw_overlay(img: np.ndarray, landmarks: Optional[LandmarkResult], payload: 
     if diag and diag.get("points"):
         valid_flags = [p["z"] is not None for p in diag["points"]]
         for i, p in enumerate(diag["points"]):
-            if str(p.get("src") or "5x5") != "5x5":
+            s = str(p.get("src") or "exact")
+            if s not in ("exact", "5x5"):
                 repaired.add(i)
 
     if landmarks is not None:

@@ -146,8 +146,14 @@ class MediaPipeHandDetector:
             if gs:
                 canned = str(gs[0].category_name)
                 canned_score = float(gs[0].score)
+        world_3d = None
+        if getattr(res, "hand_world_landmarks", None):
+            wlm = res.hand_world_landmarks[0]
+            if len(wlm) == 21:
+                world_3d = np.array([[p.x, p.y, p.z] for p in wlm], dtype=np.float64)
         return LandmarkResult(points_px=pts, handedness=label, score=score,
-                              canned=canned, canned_score=canned_score)
+                              canned=canned, canned_score=canned_score,
+                              world_3d=world_3d)
 
     def close(self):
         for obj in (self._gesture, self._landmarker):
@@ -177,6 +183,7 @@ class AsyncHandDetector:
         self._new_frame = threading.Condition(self._lock)
         self._pending: Optional[tuple] = None
         self._latest: Optional[LandmarkResult] = None
+        self._latest_meta = None
         self._latest_ts = 0.0
         self._frame_no = 0
         self._result_no = 0
@@ -192,12 +199,26 @@ class AsyncHandDetector:
                 if self._pending is None:
                     self._new_frame.wait(timeout=0.05)
                     continue
-                bgr, ts, seq = self._pending
+                bgr, ts, seq, meta, roi = self._pending
                 self._pending = None
             try:
                 res = self._sync.detect(bgr, ts)
+                if res is not None and roi is not None:
+                    x0, y0, _, _ = roi
+                    pts = res.points_px.copy()
+                    pts[:, 0] += float(x0)
+                    pts[:, 1] += float(y0)
+                    res = LandmarkResult(
+                        points_px=pts,
+                        handedness=res.handedness,
+                        score=res.score,
+                        canned=res.canned,
+                        canned_score=res.canned_score,
+                        world_3d=res.world_3d,
+                    )
                 with self._lock:
                     self._latest = res
+                    self._latest_meta = meta
                     self._latest_ts = time.time()
                     self._result_no = seq
                     self._err = None
@@ -205,22 +226,29 @@ class AsyncHandDetector:
                 with self._lock:
                     self._err = str(exc)
                     self._latest = None
+                    self._latest_meta = None
 
     # ------------------------------------------------------------------
-    def submit(self, color_bgr: np.ndarray, timestamp_s: Optional[float] = None) -> None:
-        """提交一帧（旧帧直接丢弃，只保留最新）。"""
+    def submit(self, color_bgr: np.ndarray, timestamp_s: Optional[float] = None,
+               meta=None, roi: Optional[tuple] = None) -> None:
+        """提交一帧（旧帧直接丢弃，只保留最新）。meta 可携带同帧 depth_m/intrinsics 确保时空对齐。"""
         with self._lock:
             self._frame_no += 1
-            self._pending = (color_bgr, timestamp_s, self._frame_no)
+            self._pending = (color_bgr, timestamp_s, self._frame_no, meta, roi)
             self._new_frame.notify()
 
     def latest(self) -> tuple:
         """返回 (landmarks|None, age_ms, seq)。age 超阈值视为无手。"""
+        lm, age, seq, _meta = self.latest_with_meta()
+        return lm, age, seq
+
+    def latest_with_meta(self) -> tuple:
+        """返回 (landmarks|None, age_ms, seq, meta)。meta 为该结果对应的原始帧上下文。"""
         with self._lock:
             age = (time.time() - self._latest_ts) * 1000.0 if self._latest_ts else 1e9
             if self._latest is None or age > self.max_stale_ms:
-                return None, age, self._result_no
-            return self._latest, age, self._result_no
+                return None, age, self._result_no, None
+            return self._latest, age, self._result_no, self._latest_meta
 
     @property
     def error(self) -> Optional[str]:

@@ -609,7 +609,7 @@ JSON 的 `diagnostics.ik_refined` 记录本帧生效的手指数量（0–5）�
 - 新增 `tools/gui_perf.py`：分离 worker 与主线程计时，快速定位"卡"在求解还是画图。
 - 自检 105 项全绿（新增 `test_ik_refine`，含 2/5/8 mm A/B 断言）。
 
-## 17. v1.4（待真机验证，未发布）：语义手势准确率
+## 17. v1.4：语义手势准确率
 
 ### 17.1 现场症状
 
@@ -668,3 +668,58 @@ JSON 的 `diagnostics.ik_refined` 记录本帧生效的手指数量（0–5）�
 - 手指正对镜头（沿光轴）时 2D 投影缩短，`straight_2d` 会偏低；这种情形由 3D 的 `z_forward` 判据接管，`cross_2d` 不会误杀。
 - `pose_source=world` 时不做"指尖被拉到远侧"的深度污染分支（world 的 z 与深度无关），只保留"3D 伸 / 2D 蜷 → 以 2D 为准"。
 - 拇指的 0.80 / 0.62 阈值来自合成手比例，真机需按现场手型确认；GUI 里"图标 OK、实心 OK"若有一个判错，改这两个数即可。
+
+### 17.7 顺带修掉的语义 bug：竖大拇指被判成握拳
+
+真机截图里竖起大拇指，画面 `gesture=thumbs_up`，右侧"手势识别"却写"握拳 0.79"。
+
+原因是 `classify_handpose` 的判序把握拳排在最前：四指中位弯曲角 119° 直接命中握拳分支，把"只伸拇指"的手型先截走了。修法是在握拳条件上补两个排除项：
+
+- `not thumb_only`：只伸拇指（`fingers == ["thumb"]`）时不算握拳；
+- `not thumb_abducted`：拇指外展度 `thumb_sep ≥ handpose.fist_thumb_sep_min`（默认 0.65）说明拇指是张开的而非压在掌心，也不算握拳。
+
+## 18. v1.4 变更记录
+
+### 18.1 语义手势
+
+- `handpose.pose_source`（新默认 `depth`）：手势判定改用 Gemini 2 硬件 D2C 深度反投影的真实 3D，不再是 MediaPipe world landmarks 的视觉估计；`use_world_landmarks` 保留为旧字段回退。
+- `gesture3d.cross_2d`（新默认 true）：新增 `_finger_state_2d`，四指用像素直线度、拇指用像素外展度，3D 缺深度时兜底、3D 与 2D 冲突时以 2D 为准，修"指缝采到背景 → 蜷曲判成伸直"。
+- 握拳分支加 `not thumb_only` / `not thumb_abducted`（见 17.7）。
+- 新增 `tools/pose_diag.py` 合成诊断台，`--compare` 直接打印 2D 交叉 on/off 判对表。
+
+### 18.2 GUI 与性能
+
+- `_refresh_view` 复用同一个 `ImageTk.PhotoImage`（`self._img_ref.paste(im)`），不再每帧重建 Tcl 图像对象。
+- `StepResult` 新增 `read_ts`（该帧从相机取到时的墙钟），状态栏新增 `lat=<ms>`：这是"相机出帧 → 画到屏幕"的端到端延迟，和 `fps`（处理速度）不是一回事，判断卡顿应看这个。
+- `tools/gui_perf.py` 修掉 `tick` 未注册 `after` 导致 n=0 的问题（每 50 ms 采样一次），worker hook 上限由 30 s 收到 6 s 并打印 `worker.error`。
+
+### 18.3 实测数据（Gemini 2 / SN AY6G964009A / USB2.0）
+
+| 指标 | 数值 |
+|---|---|
+| `pipeline.step`（含取帧，无手） | 中位 33.4 ms → 30.0 fps |
+| 其中相机 `read`（含等帧） | 约 27–34 ms |
+| MediaPipe 检测 | 8.3 ms |
+| GUI 面板 fps | 30.0 |
+| 状态栏 `lat` | 6 ms |
+
+`ik_refine` on/off 在无手工况下都是 33.4 ms，说明求解不是瓶颈；之前测到的 46.7 ms 是进程启动首组受预热影响，不能作为常态。
+
+### 18.4 已知环境问题（不是代码问题）
+
+彩色流是 MJPG，靠 Windows Media Foundation **硬件解码**。日志里出现过：
+
+```
+HResult 0xc00d3704 "由于缺少硬件资源，硬件 MFT 启动流式传输失败"
+```
+
+表现为相机起不来、画面黑屏或掉帧。同时开着浏览器视频、剪映、播放器等占用硬解的程序时最容易触发，关掉后重启 GUI 即可恢复。排查卡顿时先看这条日志。
+
+### 18.5 补齐 v1.3 漏传的改动
+
+v1.3 发布时本地有约 30 个文件未提交，`hand_teleop/camera.py`（激光 `energy_level: auto`、硬件滤波、断流自动重启 `_apply_depth_hardware_filters`）、`detector.py`、`overlay.py`、`handpose.py`（`_tip_is_up`）等真实生效的代码不在 v1.3 里，别人 clone 下来跑不出同样的效果。本版一并补入，并新增 `hand_teleop/depth_roi.py`（深度 ROI/背景抑制的独立实现）。
+
+### 18.6 自检
+
+`tests/test_core.py` 共 112 项全绿，含 `test_pose_bg_robust`（污染工况 2D 交叉 on/off 对照，断言 off 必错、on 必对）与竖大拇指用例。
+
