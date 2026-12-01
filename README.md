@@ -367,7 +367,7 @@ finally:
 
 ---
 
-## 13. 常用手势识别（包版本 1.2.0）
+## 13. 常用手势识别（包版本 1.3.0）
 
 关键点链路已经很准，所以手势识别**不重训网络**，而是在"21 点 3D 坐标"上做几何判定，再与 MediaPipe 官方 canned 分类器融合。这是工业界最常用的两条路子（rule-based on landmarks + pretrained classifier），代价小、可解释、可调参。
 
@@ -456,7 +456,7 @@ finally:
 
 ---
 
-## 14. 深度 / 激光 / IR：用相机自身能力压手势抖动（本地迭代，未发布）
+## 14. 深度 / 激光 / IR：用相机自身能力压手势抖动（v1.2 起生效）
 
 Gemini 2 是双目 + 红外结构光（激光投射器）+ 硬件 D2C，深度本身可用，但有三处会让手势"时对时错"：
 
@@ -505,7 +505,7 @@ Gemini 2 是双目 + 红外结构光（激光投射器）+ 硬件 D2C，深度�
 - 指尖外推只补 Z，不补像素；TIP 关键点本身偏 5 px 时（侧向手势），角度仍会偏。
 - 若激光打开后出现深度"斑点噪声"（结构光散斑），把 `camera.laser.enabled=false` 或降 `energy_level` 复测。
 
-## 15. 深度约束的关节角求解（`ik_refine`，可 A/B，本地迭代）
+## 15. 深度约束的关节角求解（`ik_refine`，可 A/B，v1.3）
 
 ### 15.1 问题
 
@@ -599,3 +599,12 @@ JSON 的 `diagnostics.ik_refined` 记录本帧生效的手指数量（0–5）�
 |---|---|---|
 | `_poll_ms` | 8 | UI 轮询间隔；调大更省 CPU，调小更跟手 |
 | `_preview_max` | 640 | 预览最大边长；越大越清晰但主线程越慢 |
+
+## 16. v1.3 变更记录
+
+- 新增 `hand_teleop/ik.py`：深度约束的关节角求解（骨长先验 + 逐关节一元二次方程解析解），默认开启，`config.json → solver.ik_refine` 可 A/B；单帧求解 0.68 → 1.07 ms。
+- 合成噪声 A/B：2–8 mm 噪声下关节角误差降 43–53%，`middle pip` 抖动降 52–69%（`tools/ik_ab.py`）。
+- `main.py` 新增 `--ik on|off`；`tools/stability_test.py` 新增 `--ik`；JSON 诊断新增 `diagnostics.ik_refined`。
+- GUI 掉帧修复：`ImageTk.PhotoImage` 前改用 `cv2.resize`、画布原地换图（不再 `delete("all")`）、预览限 640 px、轮询 30 ms → 8 ms；实测面板 fps 30.1、显示刷新由 15.8 → 25.8 fps。
+- 新增 `tools/gui_perf.py`：分离 worker 与主线程计时，快速定位"卡"在求解还是画图。
+- 自检 105 项全绿（新增 `test_ik_refine`，含 2/5/8 mm A/B 断言）。
